@@ -1,0 +1,215 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1150" viewBox="0 0 1600 1150">
+  <rect width="1600" height="1150" fill="#ffffff"/>
+
+  <g font-family="Segoe UI, Arial, sans-serif">
+    <text x="800" y="48" text-anchor="middle" font-size="30" font-weight="700" fill="#111">Zigbee-координатор: распиновка (этап 1)</text>
+    <text x="800" y="80" text-anchor="middle" font-size="16" fill="#555">ESP32-H2 SuperMini (radio) + ESP32-WROOM-32 DevKitC (bridge)</text>
+
+    <!-- ================= POWER ================= -->
+    <rect x="80" y="112" width="260" height="112" rx="12" fill="#fff3e0" stroke="#e65100" stroke-width="2"/>
+    <text x="210" y="146" text-anchor="middle" font-size="21" font-weight="700" fill="#bf360c">5V / 2A</text>
+    <text x="210" y="172" text-anchor="middle" font-size="14" fill="#4e342e">один источник</text>
+    <text x="210" y="196" text-anchor="middle" font-size="13" fill="#4e342e">F1 1A + SW1</text>
+    <circle cx="340" cy="145" r="7" fill="#d32f2f"/>
+    <circle cx="340" cy="190" r="7" fill="#212121"/>
+    <text x="352" y="140" font-size="13" fill="#d32f2f">+5V</text>
+    <text x="352" y="210" font-size="13" fill="#212121">GND</text>
+
+    <!-- rails -->
+    <line x1="340" y1="145" x2="990" y2="145" stroke="#d32f2f" stroke-width="5"/>
+    <line x1="340" y1="190" x2="990" y2="190" stroke="#212121" stroke-width="5"/>
+    <text x="700" y="134" text-anchor="middle" font-size="14" font-weight="600" fill="#d32f2f">5V rail</text>
+    <text x="700" y="212" text-anchor="middle" font-size="14" font-weight="600" fill="#212121">GND rail</text>
+
+    <!-- H2 power drops. Crossings without a dot are NOT connections. -->
+    <path d="M620 145 L620 330 L600 330" fill="none" stroke="#d32f2f" stroke-width="4"/>
+    <path d="M640 190 L640 375 L600 375" fill="none" stroke="#212121" stroke-width="4"/>
+
+    <!-- ESP power drops -->
+    <path d="M955 190 L955 658 L980 658" fill="none" stroke="#212121" stroke-width="4"/>
+    <path d="M970 145 L970 788 L980 788" fill="none" stroke="#d32f2f" stroke-width="4"/>
+
+    <!-- junction dots: only where power taps are actually connected -->
+    <circle cx="620" cy="145" r="5" fill="#d32f2f"/>
+    <circle cx="640" cy="190" r="5" fill="#212121"/>
+    <circle cx="970" cy="145" r="5" fill="#d32f2f"/>
+    <circle cx="955" cy="190" r="5" fill="#212121"/>
+
+    <!-- ================= H2 BOARD ================= -->
+    <text x="450" y="230" text-anchor="middle" font-size="20" font-weight="700" fill="#111">ESP32-H2 SuperMini</text>
+    <text x="450" y="252" text-anchor="middle" font-size="13" fill="#666">radio, 4 MB flash (проверить!)</text>
+    <rect x="300" y="280" width="300" height="500" rx="16" fill="#111" stroke="#000" stroke-width="2"/>
+    <!-- USB-C -->
+    <rect x="410" y="264" width="80" height="30" rx="6" fill="#bdbdbd" stroke="#616161"/>
+    <text x="450" y="284" text-anchor="middle" font-size="10" fill="#212121">USB-C</text>
+
+    <!-- left header pins -->
+    <g fill="#d4af37">
+      <rect x="285" y="318" width="20" height="24" rx="4"/>
+      <rect x="285" y="363" width="20" height="24" rx="4"/>
+      <rect x="285" y="408" width="20" height="24" rx="4"/>
+      <rect x="285" y="453" width="20" height="24" rx="4"/>
+      <rect x="285" y="498" width="20" height="24" rx="4"/>
+      <rect x="285" y="543" width="20" height="24" rx="4"/>
+      <rect x="285" y="588" width="20" height="24" rx="4"/>
+      <rect x="285" y="633" width="20" height="24" rx="4"/>
+      <rect x="285" y="678" width="20" height="24" rx="4"/>
+    </g>
+    <!-- right header pins -->
+    <g fill="#d4af37">
+      <rect x="595" y="318" width="20" height="24" rx="4"/>
+      <rect x="595" y="363" width="20" height="24" rx="4"/>
+      <rect x="595" y="408" width="20" height="24" rx="4"/>
+      <rect x="595" y="453" width="20" height="24" rx="4"/>
+      <rect x="595" y="498" width="20" height="24" rx="4"/>
+      <rect x="595" y="543" width="20" height="24" rx="4"/>
+      <rect x="595" y="588" width="20" height="24" rx="4"/>
+      <rect x="595" y="633" width="20" height="24" rx="4"/>
+      <rect x="595" y="678" width="20" height="24" rx="4"/>
+    </g>
+
+    <!-- left labels -->
+    <g font-size="13" fill="#ffffff">
+      <text x="318" y="335">TX (GPIO24)</text>
+      <text x="318" y="380" fill="#81c784" font-weight="700">RX (GPIO23)</text>
+      <text x="318" y="425">0</text>
+      <text x="318" y="470">1</text>
+      <text x="318" y="515">2</text>
+      <text x="318" y="560">3</text>
+      <text x="318" y="605">4</text>
+      <text x="318" y="650">5</text>
+      <text x="318" y="695">8</text>
+    </g>
+    <!-- right labels -->
+    <g font-size="13" fill="#ffffff" text-anchor="end">
+      <text x="585" y="335" fill="#ff8a80" font-weight="700">5V</text>
+      <text x="585" y="380" fill="#cfd8dc" font-weight="700">GND</text>
+      <text x="585" y="425" fill="#ef9a9a">3V3</text>
+      <text x="585" y="470">14</text>
+      <text x="585" y="515">13</text>
+      <text x="585" y="560">12</text>
+      <text x="585" y="605">11</text>
+      <text x="585" y="650">10</text>
+      <text x="585" y="695">9 (BOOT)</text>
+    </g>
+
+    <!-- bottom pads -->
+    <g>
+      <circle cx="390" cy="755" r="11" fill="#d4af37" stroke="#8d6e63"/>
+      <circle cx="430" cy="755" r="11" fill="#d4af37" stroke="#8d6e63"/>
+      <circle cx="470" cy="755" r="11" fill="#d4af37" stroke="#8d6e63"/>
+      <circle cx="510" cy="755" r="11" fill="#ff9800" stroke="#e65100" stroke-width="3"/>
+      <text x="390" y="782" text-anchor="middle" font-size="11" fill="#9e9e9e">26</text>
+      <text x="430" y="782" text-anchor="middle" font-size="11" fill="#9e9e9e">27</text>
+      <text x="470" y="782" text-anchor="middle" font-size="11" fill="#9e9e9e">25</text>
+      <text x="530" y="782" text-anchor="start" font-size="12" fill="#ffb74d" font-weight="700">22</text>
+    </g>
+
+    <!-- 3V3 warning -->
+    <text x="665" y="425" font-size="14" fill="#c62828" font-weight="700">3V3 не соединять!</text>
+
+    <!-- ================= ESP32 BOARD ================= -->
+    <text x="1160" y="230" text-anchor="middle" font-size="20" font-weight="700" fill="#111">ESP32-WROOM-32 DevKitC</text>
+    <text x="1160" y="252" text-anchor="middle" font-size="13" fill="#666">bridge, 38-пин (на 30-пин — по подписям)</text>
+    <rect x="1000" y="280" width="320" height="560" rx="16" fill="#111" stroke="#000" stroke-width="2"/>
+    <text x="1160" y="310" text-anchor="middle" font-size="13" fill="#9e9e9e">антенна сверху</text>
+
+    <!-- J2 pins -->
+    <g fill="#d4af37">
+      <rect x="980" y="312" width="20" height="16" rx="3"/>
+      <rect x="980" y="338" width="20" height="16" rx="3"/>
+      <rect x="980" y="364" width="20" height="16" rx="3"/>
+      <rect x="980" y="390" width="20" height="16" rx="3"/>
+      <rect x="980" y="416" width="20" height="16" rx="3"/>
+      <rect x="980" y="442" width="20" height="16" rx="3"/>
+      <rect x="980" y="468" width="20" height="16" rx="3"/>
+      <rect x="980" y="494" width="20" height="16" rx="3"/>
+      <rect x="980" y="520" width="20" height="16" rx="3"/>
+      <rect x="980" y="546" width="20" height="16" rx="3"/>
+      <rect x="980" y="572" width="20" height="16" rx="3"/>
+      <rect x="980" y="598" width="20" height="16" rx="3"/>
+      <rect x="980" y="624" width="20" height="16" rx="3"/>
+      <rect x="980" y="650" width="20" height="16" rx="3"/>
+      <rect x="980" y="676" width="20" height="16" rx="3"/>
+      <rect x="980" y="702" width="20" height="16" rx="3"/>
+      <rect x="980" y="728" width="20" height="16" rx="3"/>
+      <rect x="980" y="754" width="20" height="16" rx="3"/>
+      <rect x="980" y="780" width="20" height="16" rx="3"/>
+    </g>
+
+    <g font-size="11" fill="#ffffff">
+      <text x="1015" y="325">3V3</text>
+      <text x="1015" y="351">EN</text>
+      <text x="1015" y="377">36</text>
+      <text x="1015" y="403">39</text>
+      <text x="1015" y="429">34</text>
+      <text x="1015" y="455">35</text>
+      <text x="1015" y="481">32</text>
+      <text x="1015" y="507">33</text>
+      <text x="1015" y="533" fill="#66bb6a" font-weight="700">25 — TX</text>
+      <text x="1015" y="559" fill="#ffb74d" font-weight="700">26 — RX</text>
+      <text x="1015" y="585">27</text>
+      <text x="1015" y="611">14</text>
+      <text x="1015" y="637">12</text>
+      <text x="1015" y="663" fill="#cfd8dc" font-weight="700">GND</text>
+      <text x="1015" y="689">13</text>
+      <text x="1015" y="715">9</text>
+      <text x="1015" y="741">10</text>
+      <text x="1015" y="767">11</text>
+      <text x="1015" y="793" fill="#ff8a80" font-weight="700">5V</text>
+    </g>
+
+    <!-- USB -->
+    <rect x="1120" y="840" width="80" height="26" rx="5" fill="#bdbdbd" stroke="#616161"/>
+    <text x="1160" y="857" text-anchor="middle" font-size="10" fill="#212121">micro-USB</text>
+    <text x="1160" y="890" text-anchor="middle" font-size="12" fill="#666">J3 не используется</text>
+
+    <!-- ================= DATA WIRES ================= -->
+    <!-- H2 GPIO22 -> ESP GPIO26 (orange) with white halo -->
+    <path d="M510 755 L510 820 L920 820 L920 554 L980 554"
+          fill="none" stroke="#ffffff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M510 755 L510 820 L920 820 L920 554 L980 554"
+          fill="none" stroke="#f57c00" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="715" y="812" text-anchor="middle" font-size="13" fill="#e65100" font-weight="700">H2 TX (GPIO22) → ESP RX (GPIO26)</text>
+
+    <!-- ESP GPIO25 -> H2 GPIO23 (green) with white halo -->
+    <path d="M980 528 L940 528 L940 900 L250 900 L250 375 L285 375"
+          fill="none" stroke="#ffffff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M980 528 L940 528 L940 900 L250 900 L250 375 L285 375"
+          fill="none" stroke="#2e7d32" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="600" y="892" text-anchor="middle" font-size="13" fill="#1b5e20" font-weight="700">ESP TX (GPIO25) → H2 RX (GPIO23)</text>
+
+    <!-- optional resistors note -->
+    <text x="715" y="840" text-anchor="middle" font-size="11" fill="#666">опционально: 100–220 Ω в разрыв каждой линии</text>
+
+    <!-- ================= NOTES ================= -->
+    <rect x="80" y="960" width="1440" height="155" rx="14" fill="#f5f5f5" stroke="#bdbdbd"/>
+    <text x="110" y="992" font-size="16" font-weight="700" fill="#111">Правила</text>
+    <g font-size="14" fill="#333">
+      <text x="110" y="1022">• 5V и GND — общие для обеих плат. 3V3 — НЕ соединять.</text>
+      <text x="110" y="1048">• Один источник питания: USB и внешние 5V одновременно не подключать.</text>
+      <text x="110" y="1074">• GND обязателен, даже если платы питаются от одного блока.</text>
+      <text x="110" y="1100">• Антенны разнести на 10–20 см, желательно перпендикулярно.</text>
+
+      <text x="850" y="1022">• H2 NCP TX — только GPIO22 (нижний пятачок), не шелкография TX.</text>
+      <text x="850" y="1048">• H2 NCP RX — GPIO23 (шелкография RX), левая колонка, 2-й сверху.</text>
+      <text x="850" y="1074">• ESP32 UART1: TX = GPIO25 (J2-9), RX = GPIO26 (J2-10), 115200 8N1.</text>
+      <text x="850" y="1100">• Включать/выключать обе платы вместе; для прошивки — только USB.</text>
+    </g>
+
+    <!-- legend -->
+    <g font-size="13" fill="#333">
+      <rect x="110" y="925" width="18" height="6" fill="#d32f2f"/>
+      <text x="136" y="932">5V</text>
+      <rect x="210" y="925" width="18" height="6" fill="#212121"/>
+      <text x="236" y="932">GND</text>
+      <rect x="310" y="925" width="18" height="6" fill="#f57c00"/>
+      <text x="336" y="932">H2 TX → ESP RX</text>
+      <rect x="520" y="925" width="18" height="6" fill="#2e7d32"/>
+      <text x="546" y="932">ESP TX → H2 RX</text>
+      <circle cx="720" cy="928" r="5" fill="#111"/>
+      <text x="735" y="932">точка = соединение; пересечение без точки — нет</text>
+    </g>
+  </g>
+</svg>

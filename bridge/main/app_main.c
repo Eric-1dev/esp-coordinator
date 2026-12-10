@@ -1,0 +1,66 @@
+#include <string.h>
+
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_system.h"
+#include "nvs_flash.h"
+#include "sdkconfig.h"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "tcp_bridge.h"
+#include "uart_link.h"
+#include "web_ui.h"
+#include "wifi_mgr.h"
+
+static const char *TAG = "app";
+
+static void status_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(60000));
+        ESP_LOGI(TAG, "heap %u, wifi %s, client %s, uart rx %u, dropped %u",
+                 (unsigned)esp_get_free_heap_size(),
+                 wifi_mgr_state_str(),
+                 tcp_bridge_connected() ? "up" : "down",
+                 (unsigned)uart_link_rx_bytes(),
+                 (unsigned)uart_link_dropped_bytes());
+    }
+}
+
+void app_main(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(err);
+
+    ESP_LOGI(TAG, "zigbee bridge starting, reset reason: %d, free heap: %u",
+             (int)esp_reset_reason(), (unsigned)esp_get_free_heap_size());
+
+    /* lwIP must be up before the first socket() call: the TCP task starts
+     * immediately in tcp_bridge_start(). */
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+
+    /* Radio link next: the H2 emits its NCP boot frame a few ms after reset,
+     * so have the UART draining before anything can reset it. */
+    ESP_ERROR_CHECK(uart_link_init(CONFIG_BRIDGE_UART_TX,
+                                   CONFIG_BRIDGE_UART_RX,
+                                   CONFIG_BRIDGE_UART_BAUD));
+
+    ESP_ERROR_CHECK(tcp_bridge_start((uint16_t)CONFIG_BRIDGE_TCP_PORT));
+
+    /* Wi-Fi credentials and the IP mode live in NVS and are edited via the
+     * web UI. Until a network is configured, a provisioning AP is started. */
+    ESP_ERROR_CHECK(wifi_mgr_start());
+
+    ESP_ERROR_CHECK(web_ui_start());
+
+    xTaskCreate(status_task, "status", 3072, NULL, 3, NULL);
+}

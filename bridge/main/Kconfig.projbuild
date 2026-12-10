@@ -1,0 +1,40 @@
+menu "Zigbee bridge"
+
+    config BRIDGE_TCP_PORT
+        int "TCP listen port"
+        range 1 65535
+        default 6638
+        help
+            Raw TCP port. Zigbee2MQTT: port: tcp://<ip>:6638.
+
+    config BRIDGE_UART_TX
+        int "UART TX GPIO (-> radio RX)"
+        range 0 39
+        default 25
+
+    config BRIDGE_UART_RX
+        int "UART RX GPIO (<- radio TX)"
+        range 0 39
+        default 26
+
+    config BRIDGE_UART_BAUD
+        int "UART baud rate"
+        range 9600 921600
+        default 115200
+
+    config BRIDGE_HOSTNAME
+        string "Device hostname / AP SSID prefix"
+        default "zigbee-bridge"
+        help
+            DHCP hostname announced by the bridge and the prefix of the
+            provisioning access point (e.g. zigbee-bridge-4E8D).
+
+    config BRIDGE_AP_CHANNEL
+        int "Provisioning AP channel"
+        range 1 13
+        default 6
+        help
+            Channel used by the fallback SoftAP. In AP+STA mode the AP follows
+            the channel of the connected network.
+
+endmenu

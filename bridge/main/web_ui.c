@@ -1,0 +1,642 @@
+#include "web_ui.h"
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "esp_app_desc.h"
+#include "esp_check.h"
+#include "esp_heap_caps.h"
+#include "esp_http_server.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+
+#include "settings.h"
+#include "tcp_bridge.h"
+#include "uart_link.h"
+#include "wifi_mgr.h"
+
+static const char *TAG = "web";
+
+#define BODY_MAX 768
+
+extern const uint8_t index_html_start[] asm("_binary_index_html_start");
+extern const uint8_t index_html_end[] asm("_binary_index_html_end");
+extern const uint8_t style_css_start[] asm("_binary_style_css_start");
+extern const uint8_t style_css_end[] asm("_binary_style_css_end");
+extern const uint8_t app_js_start[] asm("_binary_app_js_start");
+extern const uint8_t app_js_end[] asm("_binary_app_js_end");
+
+/* ------------------------------------------------------------------ */
+/* Small JSON writer                                                   */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char *buf;
+    size_t cap;
+    size_t len;
+    bool ok;
+} jw_t;
+
+static void jw_init(jw_t *w, char *buf, size_t cap)
+{
+    w->buf = buf;
+    w->cap = cap;
+    w->len = 0;
+    w->ok = true;
+    if (cap > 0) {
+        buf[0] = '\0';
+    }
+}
+
+static void jw_raw(jw_t *w, const char *s)
+{
+    size_t n = strlen(s);
+    if (!w->ok || w->len + n >= w->cap) {
+        w->ok = false;
+        return;
+    }
+    memcpy(w->buf + w->len, s, n + 1);
+    w->len += n;
+}
+
+static void jw_printf(jw_t *w, const char *fmt, ...)
+{
+    if (!w->ok) {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(w->buf + w->len, w->cap - w->len, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= w->cap - w->len) {
+        w->ok = false;
+        return;
+    }
+    w->len += (size_t)n;
+}
+
+static void jw_string(jw_t *w, const char *s)
+{
+    jw_raw(w, "\"");
+    if (!w->ok) {
+        return;
+    }
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        switch (*p) {
+        case '"':
+            jw_raw(w, "\\\"");
+            break;
+        case '\\':
+            jw_raw(w, "\\\\");
+            break;
+        case '\n':
+            jw_raw(w, "\\n");
+            break;
+        case '\r':
+            jw_raw(w, "\\r");
+            break;
+        case '\t':
+            jw_raw(w, "\\t");
+            break;
+        default:
+            if (*p < 0x20) {
+                jw_printf(w, "\\u%04x", *p);
+            } else {
+                char one[2] = { (char)*p, '\0' };
+                jw_raw(w, one);
+            }
+            break;
+        }
+        if (!w->ok) {
+            return;
+        }
+    }
+    jw_raw(w, "\"");
+}
+
+static esp_err_t send_json(httpd_req_t *req, const char *status, jw_t *w)
+{
+    if (!w->ok) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"internal buffer overflow\"}");
+    }
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, w->buf, (ssize_t)w->len);
+}
+
+static esp_err_t send_error(httpd_req_t *req, const char *status, const char *msg)
+{
+    char buf[256];
+    jw_t w;
+    jw_init(&w, buf, sizeof(buf));
+    jw_raw(&w, "{\"ok\":false,\"error\":");
+    jw_string(&w, msg);
+    jw_raw(&w, "}");
+    return send_json(req, status, &w);
+}
+
+static esp_err_t send_ok(httpd_req_t *req)
+{
+    char buf[32];
+    jw_t w;
+    jw_init(&w, buf, sizeof(buf));
+    jw_raw(&w, "{\"ok\":true}");
+    return send_json(req, "200 OK", &w);
+}
+
+/* ------------------------------------------------------------------ */
+/* Form body helpers                                                   */
+/* ------------------------------------------------------------------ */
+
+static int hexval(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+static void url_decode(const char *src, size_t len, char *dst, size_t cap)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < len && o + 1 < cap; i++) {
+        char c = src[i];
+        if (c == '+') {
+            dst[o++] = ' ';
+        } else if (c == '%' && i + 2 < len) {
+            int hi = hexval(src[i + 1]);
+            int lo = hexval(src[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                dst[o++] = (char)((hi << 4) | lo);
+                i += 2;
+            } else {
+                dst[o++] = c;
+            }
+        } else {
+            dst[o++] = c;
+        }
+    }
+    dst[o] = '\0';
+}
+
+static bool form_value(const char *body, const char *key, char *out, size_t cap)
+{
+    size_t klen = strlen(key);
+    const char *p = body;
+
+    while (p != NULL && *p != '\0') {
+        const char *amp = strchr(p, '&');
+        size_t seg = amp != NULL ? (size_t)(amp - p) : strlen(p);
+        if (seg > klen && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            url_decode(p + klen + 1, seg - klen - 1, out, cap);
+            return true;
+        }
+        p = amp != NULL ? amp + 1 : NULL;
+    }
+    return false;
+}
+
+static bool form_flag(const char *body, const char *key)
+{
+    char tmp[8];
+    if (!form_value(body, key, tmp, sizeof(tmp))) {
+        return false;
+    }
+    return strcmp(tmp, "1") == 0 || strcmp(tmp, "true") == 0 || strcmp(tmp, "on") == 0;
+}
+
+static esp_err_t read_body(httpd_req_t *req, char *buf, size_t cap)
+{
+    if (req->content_len >= cap) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    size_t total = 0;
+    while (total < req->content_len) {
+        int ret = httpd_req_recv(req, buf + total, req->content_len - total);
+        if (ret == HTTPD_SOCK_ERR_TIMEOUT) {
+            continue;
+        }
+        if (ret <= 0) {
+            return ESP_FAIL;
+        }
+        total += (size_t)ret;
+    }
+    buf[total] = '\0';
+    return ESP_OK;
+}
+
+static bool valid_ipv4(const char *s)
+{
+    esp_ip4_addr_t addr;
+    return s != NULL && s[0] != '\0' && esp_netif_str_to_ip4(s, &addr) == ESP_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Static assets                                                       */
+/* ------------------------------------------------------------------ */
+
+static esp_err_t send_asset(httpd_req_t *req, const char *type,
+                            const uint8_t *start, const uint8_t *end)
+{
+    httpd_resp_set_type(req, type);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, (const char *)start, (ssize_t)(end - start));
+}
+
+static esp_err_t index_get(httpd_req_t *req)
+{
+    return send_asset(req, "text/html; charset=utf-8", index_html_start, index_html_end);
+}
+
+static esp_err_t style_get(httpd_req_t *req)
+{
+    return send_asset(req, "text/css; charset=utf-8", style_css_start, style_css_end);
+}
+
+static esp_err_t app_get(httpd_req_t *req)
+{
+    return send_asset(req, "application/javascript; charset=utf-8",
+                      app_js_start, app_js_end);
+}
+
+/* ------------------------------------------------------------------ */
+/* API                                                                 */
+/* ------------------------------------------------------------------ */
+
+static esp_err_t status_get(httpd_req_t *req)
+{
+    char buf[2048];
+    jw_t w;
+    jw_init(&w, buf, sizeof(buf));
+
+    bridge_settings_t cfg;
+    wifi_mgr_get_config(&cfg);
+    wifi_lease_t lease;
+    wifi_mgr_snapshot_lease(&lease);
+
+    const esp_app_desc_t *desc = esp_app_get_description();
+
+    jw_raw(&w, "{\"ok\":true,\"fw\":");
+    jw_string(&w, desc->version);
+    jw_raw(&w, ",\"state\":");
+    jw_string(&w, wifi_mgr_state_str());
+    jw_printf(&w, ",\"dhcp\":%s", cfg.dhcp ? "true" : "false");
+    jw_raw(&w, ",\"ssid\":");
+    jw_string(&w, cfg.ssid);
+    jw_raw(&w, ",\"ip\":");
+    jw_string(&w, lease.ip);
+    jw_raw(&w, ",\"netmask\":");
+    jw_string(&w, lease.netmask);
+    jw_raw(&w, ",\"gateway\":");
+    jw_string(&w, lease.gateway);
+    jw_raw(&w, ",\"dns\":");
+    jw_string(&w, lease.dns);
+    jw_printf(&w, ",\"rssi\":%d", wifi_mgr_rssi());
+    jw_printf(&w, ",\"ap_active\":%s", wifi_mgr_ap_active() ? "true" : "false");
+    jw_raw(&w, ",\"ap_ssid\":");
+    jw_string(&w, wifi_mgr_ap_ssid());
+    jw_printf(&w, ",\"tcp\":%s", tcp_bridge_connected() ? "true" : "false");
+    jw_printf(&w, ",\"uart_rx\":%u", (unsigned)uart_link_rx_bytes());
+    jw_printf(&w, ",\"uart_dropped\":%u", (unsigned)uart_link_dropped_bytes());
+    jw_printf(&w, ",\"heap\":%u", (unsigned)esp_get_free_heap_size());
+    jw_printf(&w, ",\"uptime\":%lld", (long long)(esp_timer_get_time() / 1000000LL));
+    jw_printf(&w, ",\"reset_reason\":%d", (int)esp_reset_reason());
+    jw_raw(&w, "}");
+
+    return send_json(req, "200 OK", &w);
+}
+
+static esp_err_t config_get(httpd_req_t *req)
+{
+    char buf[512];
+    jw_t w;
+    jw_init(&w, buf, sizeof(buf));
+
+    bridge_settings_t cfg;
+    wifi_mgr_get_config(&cfg);
+
+    jw_raw(&w, "{\"ok\":true,\"ssid\":");
+    jw_string(&w, cfg.ssid);
+    jw_printf(&w, ",\"password_set\":%s", cfg.password[0] != '\0' ? "true" : "false");
+    jw_printf(&w, ",\"dhcp\":%s", cfg.dhcp ? "true" : "false");
+    jw_raw(&w, ",\"ip\":");
+    jw_string(&w, cfg.ip);
+    jw_raw(&w, ",\"netmask\":");
+    jw_string(&w, cfg.netmask);
+    jw_raw(&w, ",\"gateway\":");
+    jw_string(&w, cfg.gateway);
+    jw_raw(&w, ",\"dns\":");
+    jw_string(&w, cfg.dns);
+    jw_printf(&w, ",\"ap_active\":%s", wifi_mgr_ap_active() ? "true" : "false");
+    jw_raw(&w, ",\"ap_ssid\":");
+    jw_string(&w, wifi_mgr_ap_ssid());
+    jw_raw(&w, "}");
+
+    return send_json(req, "200 OK", &w);
+}
+
+static void restart_cb(void *arg)
+{
+    (void)arg;
+    esp_restart();
+}
+
+static void schedule_restart(uint32_t delay_ms)
+{
+    esp_timer_handle_t timer;
+    const esp_timer_create_args_t args = {
+        .callback = restart_cb,
+        .name = "restart",
+    };
+    if (esp_timer_create(&args, &timer) == ESP_OK) {
+        esp_timer_start_once(timer, (uint64_t)delay_ms * 1000ULL);
+    } else {
+        esp_restart();
+    }
+}
+
+static esp_err_t config_post(httpd_req_t *req)
+{
+    char body[BODY_MAX];
+    esp_err_t err = read_body(req, body, sizeof(body));
+    if (err == ESP_ERR_INVALID_SIZE) {
+        return send_error(req, "413 Payload Too Large", "Слишком большой запрос");
+    }
+    if (err != ESP_OK) {
+        return send_error(req, "400 Bad Request", "Не удалось прочитать запрос");
+    }
+
+    bridge_settings_t cur;
+    wifi_mgr_get_config(&cur);
+    bridge_settings_t next = cur;
+
+    char ssid[SETTINGS_SSID_MAX + 1];
+    if (!form_value(body, "ssid", ssid, sizeof(ssid)) || ssid[0] == '\0') {
+        return send_error(req, "400 Bad Request", "Укажите имя сети (SSID)");
+    }
+    if (strlen(ssid) > SETTINGS_SSID_MAX) {
+        return send_error(req, "400 Bad Request", "SSID длиннее 32 байт");
+    }
+    strlcpy(next.ssid, ssid, sizeof(next.ssid));
+
+    bool keep_password = form_flag(body, "password_keep");
+    if (!keep_password) {
+        char pass[SETTINGS_PASSWORD_MAX + 1];
+        if (form_value(body, "password", pass, sizeof(pass))) {
+            size_t len = strlen(pass);
+            if (len > SETTINGS_PASSWORD_MAX) {
+                return send_error(req, "400 Bad Request", "Пароль длиннее 64 символов");
+            }
+            if (len > 0 && len < 8) {
+                return send_error(req, "400 Bad Request",
+                                  "Пароль WPA2 должен быть не короче 8 символов");
+            }
+            strlcpy(next.password, pass, sizeof(next.password));
+        }
+    }
+
+    next.dhcp = form_flag(body, "dhcp");
+
+    if (!next.dhcp) {
+        char ip[SETTINGS_IP_STR_MAX], mask[SETTINGS_IP_STR_MAX];
+        char gw[SETTINGS_IP_STR_MAX], dns[SETTINGS_IP_STR_MAX] = "";
+
+        if (!form_value(body, "ip", ip, sizeof(ip)) ||
+            !form_value(body, "netmask", mask, sizeof(mask)) ||
+            !form_value(body, "gateway", gw, sizeof(gw))) {
+            return send_error(req, "400 Bad Request",
+                              "Для статического IP нужны адрес, маска и шлюз");
+        }
+        form_value(body, "dns", dns, sizeof(dns));
+
+        if (!valid_ipv4(ip) || !valid_ipv4(mask) || !valid_ipv4(gw)) {
+            return send_error(req, "400 Bad Request", "Некорректный IPv4-адрес");
+        }
+        if (dns[0] != '\0' && !valid_ipv4(dns)) {
+            return send_error(req, "400 Bad Request", "Некорректный DNS-адрес");
+        }
+
+        esp_ip4_addr_t a;
+        esp_netif_str_to_ip4(ip, &a);
+        if (a.addr == 0) {
+            return send_error(req, "400 Bad Request", "IP-адрес не может быть 0.0.0.0");
+        }
+
+        strlcpy(next.ip, ip, sizeof(next.ip));
+        strlcpy(next.netmask, mask, sizeof(next.netmask));
+        strlcpy(next.gateway, gw, sizeof(next.gateway));
+        strlcpy(next.dns, dns, sizeof(next.dns));
+    }
+
+    err = settings_save(&next);
+    if (err != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "Не удалось сохранить настройки");
+    }
+
+    ESP_LOGI(TAG, "config saved: ssid=\"%s\", %s", next.ssid,
+             next.dhcp ? "DHCP" : "static");
+
+    esp_err_t rc = send_ok(req);
+    schedule_restart(800);
+    return rc;
+}
+
+static esp_err_t lease_post(httpd_req_t *req)
+{
+    char body[BODY_MAX];
+    esp_err_t err = read_body(req, body, sizeof(body));
+    if (err != ESP_OK) {
+        return send_error(req, "400 Bad Request", "Не удалось прочитать запрос");
+    }
+
+    bridge_settings_t cfg;
+    wifi_mgr_get_config(&cfg);
+
+    char ssid[SETTINGS_SSID_MAX + 1];
+    if (!form_value(body, "ssid", ssid, sizeof(ssid)) || ssid[0] == '\0') {
+        strlcpy(ssid, cfg.ssid, sizeof(ssid));
+    }
+    if (ssid[0] == '\0') {
+        return send_error(req, "400 Bad Request", "Сначала укажите имя сети (SSID)");
+    }
+
+    char pass[SETTINGS_PASSWORD_MAX + 1];
+    bool keep_password = form_flag(body, "password_keep");
+    if (keep_password || !form_value(body, "password", pass, sizeof(pass))) {
+        strlcpy(pass, cfg.password, sizeof(pass));
+    }
+
+    wifi_lease_t lease;
+    err = wifi_mgr_probe_lease(ssid, pass, &lease, 15000);
+    if (err != ESP_OK) {
+        return send_error(req, "502 Bad Gateway",
+                          "Не удалось получить адрес по DHCP. Проверьте SSID и пароль.");
+    }
+
+    char buf[320];
+    jw_t w;
+    jw_init(&w, buf, sizeof(buf));
+    jw_raw(&w, "{\"ok\":true,\"ip\":");
+    jw_string(&w, lease.ip);
+    jw_raw(&w, ",\"netmask\":");
+    jw_string(&w, lease.netmask);
+    jw_raw(&w, ",\"gateway\":");
+    jw_string(&w, lease.gateway);
+    jw_raw(&w, ",\"dns\":");
+    jw_string(&w, lease.dns);
+    jw_raw(&w, "}");
+    return send_json(req, "200 OK", &w);
+}
+
+static int cmp_rssi(const void *a, const void *b)
+{
+    const wifi_ap_record_t *ra = *(const wifi_ap_record_t *const *)a;
+    const wifi_ap_record_t *rb = *(const wifi_ap_record_t *const *)b;
+    return rb->rssi - ra->rssi;
+}
+
+static esp_err_t scan_get(httpd_req_t *req)
+{
+    wifi_ap_record_t *recs = NULL;
+    uint16_t count = 0;
+    esp_err_t err = wifi_mgr_scan(&recs, &count);
+
+    if (err == ESP_ERR_WIFI_STATE) {
+        return send_error(req, "409 Conflict",
+                          "Wi-Fi занят подключением, повторите через секунду");
+    }
+    if (err != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "Сканирование не удалось");
+    }
+
+    const wifi_ap_record_t *sorted[40];
+    size_t n = 0;
+    for (uint16_t i = 0; i < count && n < 40; i++) {
+        bool dup = false;
+        for (size_t j = 0; j < n; j++) {
+            if (strcmp((const char *)recs[i].ssid, (const char *)sorted[j]->ssid) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            sorted[n++] = &recs[i];
+        }
+    }
+    qsort(sorted, n, sizeof(sorted[0]), cmp_rssi);
+
+    size_t cap = 256 + n * 256;
+    char *buf = malloc(cap);
+    if (buf == NULL) {
+        free(recs);
+        return send_error(req, "500 Internal Server Error", "Нет памяти");
+    }
+
+    jw_t w;
+    jw_init(&w, buf, cap);
+    jw_raw(&w, "{\"ok\":true,\"networks\":[");
+    for (size_t i = 0; i < n; i++) {
+        if (i > 0) {
+            jw_raw(&w, ",");
+        }
+        jw_raw(&w, "{\"ssid\":");
+        jw_string(&w, (const char *)sorted[i]->ssid);
+        jw_printf(&w, ",\"rssi\":%d,\"auth\":%d}", sorted[i]->rssi,
+                  (int)sorted[i]->authmode);
+    }
+    jw_raw(&w, "]}");
+
+    free(recs);
+    esp_err_t rc = send_json(req, "200 OK", &w);
+    free(buf);
+    return rc;
+}
+
+static esp_err_t restart_post(httpd_req_t *req)
+{
+    esp_err_t rc = send_ok(req);
+    schedule_restart(500);
+    return rc;
+}
+
+static esp_err_t factory_post(httpd_req_t *req)
+{
+    settings_erase();
+    ESP_LOGW(TAG, "factory reset requested, restarting");
+    esp_err_t rc = send_ok(req);
+    schedule_restart(500);
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Fallback                                                            */
+/* ------------------------------------------------------------------ */
+
+static esp_err_t fallback_get(httpd_req_t *req)
+{
+    if (strncmp(req->uri, "/api/", 5) == 0) {
+        return send_error(req, "404 Not Found", "Неизвестный метод API");
+    }
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", "/");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+esp_err_t web_ui_start(void)
+{
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.max_uri_handlers = 16;
+    config.max_open_sockets = 5;
+    config.stack_size = 8192;
+    config.lru_purge_enable = true;
+    config.uri_match_fn = httpd_uri_match_wildcard;
+    config.recv_wait_timeout = 10;
+    config.send_wait_timeout = 10;
+
+    httpd_handle_t server = NULL;
+    ESP_RETURN_ON_ERROR(httpd_start(&server, &config), TAG, "httpd_start failed");
+
+    const httpd_uri_t routes[] = {
+        { .uri = "/", .method = HTTP_GET, .handler = index_get },
+        { .uri = "/style.css", .method = HTTP_GET, .handler = style_get },
+        { .uri = "/app.js", .method = HTTP_GET, .handler = app_get },
+        { .uri = "/api/status", .method = HTTP_GET, .handler = status_get },
+        { .uri = "/api/config", .method = HTTP_GET, .handler = config_get },
+        { .uri = "/api/config", .method = HTTP_POST, .handler = config_post },
+        { .uri = "/api/lease", .method = HTTP_POST, .handler = lease_post },
+        { .uri = "/api/scan", .method = HTTP_GET, .handler = scan_get },
+        { .uri = "/api/restart", .method = HTTP_POST, .handler = restart_post },
+        { .uri = "/api/factory-reset", .method = HTTP_POST, .handler = factory_post },
+        /* Must stay last: catches captive-portal probes and unknown paths. */
+        { .uri = "/*", .method = HTTP_GET, .handler = fallback_get },
+    };
+
+    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
+        esp_err_t err = httpd_register_uri_handler(server, &routes[i]);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "register %s failed: %s", routes[i].uri, esp_err_to_name(err));
+            httpd_stop(server);
+            return err;
+        }
+    }
+
+    ESP_LOGI(TAG, "web UI on http://<device-ip>/ (%u routes)",
+             (unsigned)(sizeof(routes) / sizeof(routes[0])));
+    return ESP_OK;
+}

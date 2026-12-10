@@ -1,0 +1,28 @@
+# Bridge: ESP32-WROOM-32 DevKitC, raw TCP :6638 <-> UART1 (TX 25 / RX 26)
+CONFIG_IDF_TARGET="esp32"
+
+# DevKitC V4 has 4 MB flash.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
+
+# Single factory app with 1.5 MB for the app (web UI + HTTP server).
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+
+# Console on UART0 (USB-UART bridge on the devkit). Never the radio UART.
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+CONFIG_FREERTOS_HZ=1000
+
+# Task WDT: 10 s, panic -> reboot.
+CONFIG_ESP_TASK_WDT_EN=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
+CONFIG_ESP_TASK_WDT_PANIC=y
+
+# Wi-Fi station powersave off: lower latency for the NCP link.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32
+
+# HTTP server: keep the socket count low, the bridge is not a web farm.
+CONFIG_LWIP_MAX_SOCKETS=10
