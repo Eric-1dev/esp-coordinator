@@ -37,6 +37,13 @@ const state = {
   pollTimer: null,
   toastTimer: null,
   apSsid: '',
+  otaSlotSize: 0,
+};
+
+const ota = {
+  file: null,
+  xhr: null,
+  busy: false,
 };
 
 /* ── Helpers ─────────────────────────────────────────────── */
@@ -181,6 +188,26 @@ function renderStatus(st) {
     netHint.textContent =
       `Устройство в режиме настройки. Точка доступа «${state.apSsid}», ` +
       'адрес http://192.168.4.1/ — эти же настройки доступны по локальной сети.';
+  }
+
+  /* Firmware / OTA info */
+  setText('ota-current-version', st.fw ? `v${st.fw}` : '—');
+  setText('ota-running-partition', st.partition || '—');
+  setText('ota-next-partition', st.next_partition || '—');
+
+  const otaAvail = $('ota-available');
+  otaAvail.textContent = st.ota_available ? 'да' : 'нет';
+  otaAvail.className = st.ota_available ? 'state-ok' : 'state-warn';
+
+  state.otaSlotSize = Number(st.ota_slot_size) || 0;
+  setText('ota-slot-size', state.otaSlotSize ? fmtBytes(state.otaSlotSize) : '—');
+
+  const radioBtn = $('radio-restart-btn');
+  if (radioBtn) {
+    radioBtn.disabled = !st.radio_reset;
+    radioBtn.title = st.radio_reset
+      ? 'Сброс ESP32-H2 командой NCP_RESET по UART'
+      : 'Сброс радио недоступен';
   }
 }
 
@@ -415,6 +442,26 @@ async function factoryReset() {
   watchReboot();
 }
 
+async function restartRadio() {
+  const ok = window.confirm(
+    'Перезагрузить радио ESP32-H2?\n\n' +
+    'Zigbee-сеть и сопряжённые устройства сохранятся. ' +
+    'TCP-сессия Zigbee2MQTT переподключится автоматически.'
+  );
+  if (!ok) return;
+
+  const btn = $('radio-restart-btn');
+  btn.disabled = true;
+  try {
+    await formPost('/api/radio/restart', new URLSearchParams());
+    toast('Радио перезагружается, Zigbee2MQTT переподключится автоматически', 'ok', 5000);
+  } catch (e) {
+    toast(e.message, 'error', 6000);
+  } finally {
+    setTimeout(() => { btn.disabled = false; }, 1500);
+  }
+}
+
 function watchReboot() {
   const started = Date.now();
 
@@ -440,6 +487,110 @@ function watchReboot() {
   };
 
   setTimeout(tick, 3000);
+}
+
+/* ── Firmware update (OTA) ───────────────────────────────── */
+
+function selectOtaFile(file) {
+  if (!file || ota.busy) return;
+  if (!/\.bin$/i.test(file.name)) {
+    toast('Выберите файл прошивки с расширением .bin', 'error');
+    return;
+  }
+  if (state.otaSlotSize && file.size > state.otaSlotSize) {
+    toast(`Файл ${fmtBytes(file.size)} больше OTA-слота ${fmtBytes(state.otaSlotSize)}`, 'error', 6000);
+    return;
+  }
+
+  ota.file = file;
+  setText('ota-file-name', file.name);
+  setText('ota-file-size', fmtBytes(file.size));
+  $('ota-file-info').hidden = false;
+  $('ota-upload-btn').disabled = false;
+  $('ota-progress').hidden = true;
+  $('ota-progress-text').hidden = true;
+  $('ota-progress-bar').style.width = '0%';
+}
+
+function clearOtaFile() {
+  if (ota.busy) return;
+  ota.file = null;
+  $('ota-file').value = '';
+  $('ota-file-info').hidden = true;
+  $('ota-upload-btn').disabled = true;
+  $('ota-progress').hidden = true;
+  $('ota-progress-text').hidden = true;
+  $('ota-progress-bar').style.width = '0%';
+}
+
+function setOtaProgress(pct) {
+  const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+  $('ota-progress').hidden = false;
+  $('ota-progress-text').hidden = false;
+  $('ota-progress-bar').style.width = `${clamped}%`;
+  setText('ota-progress-text', clamped >= 100 ? 'Проверка образа…' : `${clamped}%`);
+}
+
+function otaFailed(message) {
+  ota.busy = false;
+  ota.xhr = null;
+  state.saving = false;
+  $('ota-upload-btn').disabled = !ota.file;
+  $('ota-clear-btn').disabled = false;
+  $('ota-progress').hidden = true;
+  $('ota-progress-text').hidden = true;
+  $('ota-progress-bar').style.width = '0%';
+  toast(message, 'error', 7000);
+}
+
+function uploadFirmware() {
+  if (!ota.file || ota.busy) return;
+
+  const file = ota.file;
+  const ok = window.confirm(
+    `Прошить ${file.name} (${fmtBytes(file.size)})?\n\n` +
+    'Не отключайте питание до завершения обновления. ' +
+    'Устройство перезагрузится автоматически.'
+  );
+  if (!ok) return;
+
+  ota.busy = true;
+  state.saving = true;              /* pause status polling while uploading */
+  $('ota-upload-btn').disabled = true;
+  $('ota-clear-btn').disabled = true;
+  setOtaProgress(0);
+
+  const xhr = new XMLHttpRequest();
+  ota.xhr = xhr;
+  xhr.open('POST', '/api/ota');
+  xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+  xhr.upload.addEventListener('progress', (event) => {
+    if (!event.lengthComputable) return;
+    setOtaProgress(Math.round((event.loaded / event.total) * 100));
+  });
+
+  xhr.addEventListener('load', () => {
+    let data = {};
+    try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) { data = {}; }
+
+    if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
+      setText('ota-progress-text', 'Готово, перезагрузка…');
+      showOverlay(
+        'Прошивка записана. Устройство перезагружается…',
+        'Не отключайте питание. Страница перезагрузится, когда устройство снова выйдет на связь.'
+      );
+      watchReboot();
+      return;
+    }
+
+    otaFailed(data.error || `Не удалось обновить прошивку (HTTP ${xhr.status})`);
+  });
+
+  xhr.addEventListener('error', () => otaFailed('Соединение прервано во время загрузки'));
+  xhr.addEventListener('abort', () => otaFailed('Загрузка отменена'));
+
+  xhr.send(file);
 }
 
 /* ── UI wiring ───────────────────────────────────────────── */
@@ -469,7 +620,34 @@ function init() {
   $('lease-btn').addEventListener('click', useDhcpLease);
   $('save-btn').addEventListener('click', saveConfig);
   $('restart-btn').addEventListener('click', restartDevice);
+  $('radio-restart-btn').addEventListener('click', restartRadio);
   $('factory-btn').addEventListener('click', factoryReset);
+
+  $('ota-file').addEventListener('change', (event) => {
+    selectOtaFile(event.target.files && event.target.files[0]);
+  });
+  $('ota-upload-btn').addEventListener('click', uploadFirmware);
+  $('ota-clear-btn').addEventListener('click', clearOtaFile);
+
+  const drop = $('ota-drop');
+  drop.addEventListener('dragenter', (event) => {
+    event.preventDefault();
+    if (!ota.busy) drop.classList.add('is-drag');
+  });
+  drop.addEventListener('dragover', (event) => {
+    event.preventDefault();
+    if (!ota.busy) drop.classList.add('is-drag');
+  });
+  ['dragleave', 'dragend'].forEach((name) => {
+    drop.addEventListener(name, () => drop.classList.remove('is-drag'));
+  });
+  drop.addEventListener('drop', (event) => {
+    event.preventDefault();
+    drop.classList.remove('is-drag');
+    if (ota.busy) return;
+    const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+    selectOtaFile(file);
+  });
 
   $('toggle-pass').addEventListener('click', () => {
     const input = $('password');

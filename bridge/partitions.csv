@@ -1,0 +1,24 @@
+# ESP32-WROOM-32, 4 MB flash.
+#
+# Layout:
+#   recovery_app  immutable recovery application (app,test). The bootloader
+#                 boots it when GPIO32 is held low for 3 s after reset. OTA
+#                 never writes here, so a bad main image can always be replaced
+#                 over the recovery AP. (Label is recovery_app, not recovery:
+#                 "recovery" is also a bootloader subtype name, and
+#                 gen_esp32part warns about the mismatch.)
+#   ota_0/1   normal bridge application slots. OTA writes only these.
+#
+#   main app now: ~0.9 MiB, each OTA slot: 0x170000 = 1472 KiB -> ~38% headroom.
+#   recovery app must fit 0x100000 = 1024 KiB.
+#
+# With an empty otadata the bootloader starts the first OTA slot (ota_0), so a
+# plain `idf.py flash` installs the initial main image there.
+#
+# Name,     Type, SubType, Offset,   Size,     Flags
+nvs,        data, nvs,     0x9000,   0x6000,
+otadata,    data, ota,     0xf000,   0x2000,
+phy_init,   data, phy,     0x11000,  0x1000,
+recovery_app, app, test,   0x20000,  0x100000,
+ota_0,      app,  ota_0,   0x120000, 0x170000,
+ota_1,      app,  ota_1,   0x290000, 0x170000,

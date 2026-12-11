@@ -12,11 +12,14 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
+#include "radio_reset.h"
 #include "settings.h"
 #include "tcp_bridge.h"
 #include "uart_link.h"
@@ -317,6 +320,16 @@ static esp_err_t status_get(httpd_req_t *req)
     jw_printf(&w, ",\"heap\":%u", (unsigned)esp_get_free_heap_size());
     jw_printf(&w, ",\"uptime\":%lld", (long long)(esp_timer_get_time() / 1000000LL));
     jw_printf(&w, ",\"reset_reason\":%d", (int)esp_reset_reason());
+
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    const esp_partition_t *next = esp_ota_get_next_update_partition(NULL);
+    jw_raw(&w, ",\"partition\":");
+    jw_string(&w, running != NULL ? running->label : "?");
+    jw_raw(&w, ",\"next_partition\":");
+    jw_string(&w, next != NULL ? next->label : "");
+    jw_printf(&w, ",\"ota_available\":%s", next != NULL ? "true" : "false");
+    jw_printf(&w, ",\"ota_slot_size\":%u", next != NULL ? (unsigned)next->size : 0);
+    jw_printf(&w, ",\"radio_reset\":%s", radio_reset_available() ? "true" : "false");
     jw_raw(&w, "}");
 
     return send_json(req, "200 OK", &w);
@@ -584,6 +597,170 @@ static esp_err_t factory_post(httpd_req_t *req)
     return rc;
 }
 
+/* Software reset of the ESP32-H2: send NCP_RESET over the UART link. The
+ * bridge itself keeps running; only the NCP host connection is dropped so
+ * Zigbee2MQTT reconnects to a freshly booted radio. */
+static esp_err_t radio_restart_post(httpd_req_t *req)
+{
+    if (!radio_reset_available()) {
+        return send_error(req, "409 Conflict", "Сброс радио недоступен");
+    }
+
+    esp_err_t rc = send_ok(req);
+
+    tcp_bridge_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    esp_err_t err = radio_reset_request();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "radio reset: %s", esp_err_to_name(err));
+    }
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* OTA firmware upload                                                 */
+/* ------------------------------------------------------------------ */
+
+#define OTA_BUF_SIZE 4096
+
+static portMUX_TYPE s_ota_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool s_ota_busy;
+
+static bool ota_acquire(void)
+{
+    bool ok = false;
+    taskENTER_CRITICAL(&s_ota_mux);
+    if (!s_ota_busy) {
+        s_ota_busy = true;
+        ok = true;
+    }
+    taskEXIT_CRITICAL(&s_ota_mux);
+    return ok;
+}
+
+static void ota_release(void)
+{
+    taskENTER_CRITICAL(&s_ota_mux);
+    s_ota_busy = false;
+    taskEXIT_CRITICAL(&s_ota_mux);
+}
+
+/* Raw application image (build/<project>.bin, NOT the merged factory.bin)
+ * streamed as the POST body. It is written straight into the passive OTA
+ * partition, validated by esp_ota_end(), then selected for the next boot. */
+static esp_err_t ota_post(httpd_req_t *req)
+{
+    /* The body may be abandoned on error; do not reuse this socket. */
+    httpd_resp_set_hdr(req, "Connection", "close");
+
+    if (!ota_acquire()) {
+        return send_error(req, "409 Conflict", "Обновление уже выполняется");
+    }
+
+    const esp_partition_t *update = esp_ota_get_next_update_partition(NULL);
+    if (update == NULL) {
+        ota_release();
+        return send_error(req, "409 Conflict",
+                          "В этой прошивке нет второго OTA-раздела");
+    }
+    if (req->content_len <= 0) {
+        ota_release();
+        return send_error(req, "400 Bad Request", "Пустой файл прошивки");
+    }
+    if ((size_t)req->content_len > update->size) {
+        ota_release();
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Образ %u Б больше OTA-раздела %u Б",
+                 (unsigned)req->content_len, (unsigned)update->size);
+        return send_error(req, "413 Payload Too Large", msg);
+    }
+
+    esp_ota_handle_t handle = 0;
+    esp_err_t err = esp_ota_begin(update, OTA_WITH_SEQUENTIAL_WRITES, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_begin(%s): %s", update->label, esp_err_to_name(err));
+        ota_release();
+        return send_error(req, "500 Internal Server Error",
+                          "Не удалось начать обновление");
+    }
+
+    char *buf = malloc(OTA_BUF_SIZE);
+    if (buf == NULL) {
+        esp_ota_abort(handle);
+        ota_release();
+        return send_error(req, "500 Internal Server Error", "Нет памяти для буфера");
+    }
+
+    size_t remaining = (size_t)req->content_len;
+    size_t written = 0;
+    int stalls = 0;
+    esp_err_t fail = ESP_OK;
+
+    while (remaining > 0) {
+        size_t want = remaining < OTA_BUF_SIZE ? remaining : OTA_BUF_SIZE;
+        int got = httpd_req_recv(req, buf, want);
+        if (got == HTTPD_SOCK_ERR_TIMEOUT) {
+            /* ~60 s without a single byte: give up and release the lock. */
+            if (++stalls >= 6) {
+                fail = ESP_ERR_TIMEOUT;
+                break;
+            }
+            continue;
+        }
+        stalls = 0;
+        if (got <= 0) {
+            fail = ESP_FAIL;
+            break;
+        }
+        err = esp_ota_write(handle, buf, (size_t)got);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_ota_write: %s", esp_err_to_name(err));
+            fail = err;
+            break;
+        }
+        written += (size_t)got;
+        remaining -= (size_t)got;
+    }
+
+    free(buf);
+
+    if (fail != ESP_OK) {
+        esp_ota_abort(handle);
+        ota_release();
+        ESP_LOGW(TAG, "OTA aborted after %u bytes", (unsigned)written);
+        return send_error(req, "500 Internal Server Error", "Загрузка прервана");
+    }
+
+    err = esp_ota_end(handle);
+    if (err != ESP_OK) {
+        ota_release();
+        ESP_LOGE(TAG, "esp_ota_end: %s", esp_err_to_name(err));
+        if (err == ESP_ERR_OTA_VALIDATE_FAILED) {
+            return send_error(req, "422 Unprocessable Entity",
+                              "Файл не похож на образ прошивки (нужен build/zigbee-bridge.bin)");
+        }
+        return send_error(req, "500 Internal Server Error",
+                          "Не удалось проверить образ");
+    }
+
+    err = esp_ota_set_boot_partition(update);
+    if (err != ESP_OK) {
+        ota_release();
+        ESP_LOGE(TAG, "esp_ota_set_boot_partition: %s", esp_err_to_name(err));
+        return send_error(req, "500 Internal Server Error",
+                          "Не удалось переключить загрузочный раздел");
+    }
+
+    ota_release();
+    ESP_LOGI(TAG, "OTA: %u bytes written to %s, rebooting",
+             (unsigned)written, update->label);
+
+    esp_err_t rc = send_ok(req);
+    schedule_restart(800);
+    return rc;
+}
+
 /* ------------------------------------------------------------------ */
 /* Fallback                                                            */
 /* ------------------------------------------------------------------ */
@@ -623,6 +800,8 @@ esp_err_t web_ui_start(void)
         { .uri = "/api/scan", .method = HTTP_GET, .handler = scan_get },
         { .uri = "/api/restart", .method = HTTP_POST, .handler = restart_post },
         { .uri = "/api/factory-reset", .method = HTTP_POST, .handler = factory_post },
+        { .uri = "/api/radio/restart", .method = HTTP_POST, .handler = radio_restart_post },
+        { .uri = "/api/ota", .method = HTTP_POST, .handler = ota_post },
         /* Must stay last: catches captive-portal probes and unknown paths. */
         { .uri = "/*", .method = HTTP_GET, .handler = fallback_get },
     };

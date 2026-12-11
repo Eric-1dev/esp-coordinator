@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b0f14">
+<title>Zigbee Bridge · Recovery</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --card: #111820;
+    --line: #223040;
+    --text: #e6edf5;
+    --muted: #8fa3b8;
+    --accent: #34d399;
+    --warn: #fbbf24;
+    --error: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: radial-gradient(1200px 600px at 50% -200px, #12202b 0%, var(--bg) 60%);
+    color: var(--text);
+    font: 16px/1.5 "Segoe UI", Arial, sans-serif;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 28px 16px;
+  }
+  main {
+    width: 100%;
+    max-width: 640px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    padding: 26px;
+    box-shadow: 0 24px 80px rgba(0,0,0,.45);
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 11px;
+    border: 1px solid rgba(251,191,36,.35);
+    border-radius: 999px;
+    color: var(--warn);
+    background: rgba(251,191,36,.08);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  h1 { font-size: 26px; margin: 16px 0 6px; }
+  .sub { margin: 0 0 20px; color: var(--muted); }
+  .warn {
+    margin: 0 0 20px;
+    padding: 12px 14px;
+    border-left: 3px solid var(--warn);
+    background: rgba(251,191,36,.07);
+    color: #f8e3a1;
+    border-radius: 0 10px 10px 0;
+    font-size: 14px;
+  }
+  dl {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 8px 18px;
+    margin: 0 0 22px;
+    padding: 16px;
+    background: #0d141b;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    font-size: 14px;
+  }
+  dt { color: var(--muted); }
+  dd { margin: 0; font-family: ui-monospace, Consolas, monospace; }
+  label.drop {
+    display: block;
+    border: 1.5px dashed #2c4155;
+    border-radius: 12px;
+    padding: 22px 16px;
+    text-align: center;
+    color: var(--muted);
+    cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  label.drop:hover, label.drop.drag {
+    border-color: var(--accent);
+    background: rgba(52,211,153,.05);
+  }
+  label.drop strong { color: var(--text); display: block; margin-bottom: 4px; }
+  input[type=file] { display: none; }
+  .file {
+    margin: 12px 0 0;
+    font-size: 13px;
+    color: var(--muted);
+    min-height: 20px;
+    word-break: break-all;
+  }
+  button {
+    width: 100%;
+    margin-top: 18px;
+    padding: 13px 18px;
+    border: 0;
+    border-radius: 11px;
+    background: var(--accent);
+    color: #06281d;
+    font-size: 16px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  progress {
+    width: 100%;
+    height: 12px;
+    margin-top: 16px;
+    appearance: none;
+    border-radius: 999px;
+    overflow: hidden;
+    background: #0d141b;
+    border: 1px solid var(--line);
+  }
+  progress::-webkit-progress-bar { background: #0d141b; }
+  progress::-webkit-progress-value { background: var(--accent); transition: width .2s; }
+  progress::-moz-progress-bar { background: var(--accent); }
+  .msg { min-height: 24px; margin: 12px 0 0; font-size: 14px; color: var(--muted); }
+  .msg.ok { color: var(--accent); }
+  .msg.err { color: var(--error); }
+  .foot { margin: 18px 0 0; font-size: 12px; color: #63788d; }
+  code { color: #cfe6ff; }
+</style>
+</head>
+<body>
+<main>
+  <span class="badge"><span class="dot"></span>RECOVERY MODE</span>
+  <h1>Zigbee Bridge</h1>
+  <p class="sub">Аварийный режим. Доступна только загрузка прошивки моста.</p>
+
+  <p class="warn">
+    Питание не отключать во время записи. Загружайте образ приложения
+    <code>build/zigbee-bridge.bin</code>, а не объединённый <code>factory.bin</code>.
+  </p>
+
+  <dl>
+    <dt>Прошивка</dt><dd id="ver">…</dd>
+    <dt>Запущено из</dt><dd id="run">…</dd>
+    <dt>Целевой слот</dt><dd id="target">…</dd>
+    <dt>Свободно RAM</dt><dd id="heap">…</dd>
+  </dl>
+
+  <label class="drop" id="drop" for="file">
+    <strong>Выберите файл прошивки</strong>
+    или перетащите .bin сюда
+  </label>
+  <input type="file" id="file" accept=".bin,application/octet-stream">
+  <p class="file" id="file-info"></p>
+
+  <button id="upload" disabled>Загрузить прошивку</button>
+  <progress id="progress" max="100" value="0" hidden></progress>
+  <p class="msg" id="msg"></p>
+
+  <p class="foot">
+    Открытая сеть <code>zigbee-bridge-recovery-XXXX</code>, страница
+    <code>http://192.168.4.1/</code>. После успешной записи устройство
+    перезагрузится в обычную прошивку.
+  </p>
+</main>
+
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const fmt = (n) => {
+    if (!n && n !== 0) return '—';
+    if (n < 1024) return n + ' Б';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' КиБ';
+    return (n / 1024 / 1024).toFixed(2) + ' МиБ';
+  };
+
+  let file = null;
+  let busy = false;
+
+  function setMsg(text, kind) {
+    const el = $('msg');
+    el.textContent = text || '';
+    el.className = 'msg' + (kind ? ' ' + kind : '');
+  }
+
+  function setProgress(value) {
+    const el = $('progress');
+    el.hidden = false;
+    el.value = Math.max(0, Math.min(100, value));
+  }
+
+  function pick(f) {
+    if (busy) return;
+    file = f || null;
+    if (!file) {
+      $('file-info').textContent = '';
+      $('upload').disabled = true;
+      return;
+    }
+    $('file-info').textContent = file.name + ' · ' + fmt(file.size);
+    $('upload').disabled = false;
+    setMsg('');
+  }
+
+  async function refreshStatus() {
+    try {
+      const res = await fetch('/api/status', { cache: 'no-store' });
+      const s = await res.json();
+      if (!s.ok) throw new Error(s.error || 'status');
+      $('ver').textContent = (s.project || '?') + ' ' + (s.version || '?');
+      $('run').textContent = s.running || '?';
+      $('target').textContent = (s.target || '?') + ' · ' + fmt(s.target_size);
+      $('heap').textContent = fmt(s.free_heap);
+    } catch (e) {
+      $('ver').textContent = 'нет связи';
+    }
+  }
+
+  function upload() {
+    if (!file || busy) return;
+    busy = true;
+    $('upload').disabled = true;
+    $('file').disabled = true;
+    setProgress(0);
+    setMsg('Загрузка…');
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/ota');
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) setProgress(e.loaded / e.total * 100);
+    };
+    xhr.onload = () => {
+      let res = null;
+      try { res = JSON.parse(xhr.responseText); } catch (e) {}
+      if (xhr.status === 200 && res && res.ok) {
+        setProgress(100);
+        setMsg('Прошивка записана. Устройство перезагружается в обычный режим — ' +
+               'страницу можно закрыть.', 'ok');
+      } else {
+        busy = false;
+        $('upload').disabled = false;
+        $('file').disabled = false;
+        setMsg((res && res.error) ? res.error : ('Ошибка HTTP ' + xhr.status), 'err');
+      }
+    };
+    xhr.onerror = () => {
+      busy = false;
+      $('upload').disabled = false;
+      $('file').disabled = false;
+      setMsg('Сеть недоступна. Проверьте подключение к точке доступа.', 'err');
+    };
+    xhr.send(file);
+  }
+
+  $('file').addEventListener('change', (e) => pick(e.target.files && e.target.files[0]));
+  $('upload').addEventListener('click', upload);
+
+  const drop = $('drop');
+  ['dragenter', 'dragover'].forEach((name) => {
+    drop.addEventListener(name, (e) => {
+      e.preventDefault();
+      if (!busy) drop.classList.add('drag');
+    });
+  });
+  ['dragleave', 'dragend'].forEach((name) => {
+    drop.addEventListener(name, () => drop.classList.remove('drag'));
+  });
+  drop.addEventListener('drop', (e) => {
+    e.preventDefault();
+    drop.classList.remove('drag');
+    if (busy) return;
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) {
+      file = f;
+      $('file-info').textContent = f.name + ' · ' + fmt(f.size);
+      $('upload').disabled = false;
+      setMsg('');
+    }
+  });
+
+  refreshStatus();
+})();
+</script>
+</body>
+</html>

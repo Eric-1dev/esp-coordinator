@@ -1,0 +1,15 @@
+# Recovery-specific partition table, ESP32-WROOM-32, 4 MB flash.
+#
+# Same layout as ../bridge/partitions.csv (addresses and sizes must match),
+# except recovery_app has subtype `factory` here. With a factory app present,
+# `idf.py flash` in this project writes the recovery image to 0x20000
+# automatically — the app can no longer be flashed into ota_0 (0x120000)
+# by accident.
+#
+# Name,         Type, SubType,  Offset,    Size,     Flags
+nvs,            data, nvs,      0x9000,    0x6000,
+otadata,        data, ota,      0xf000,    0x2000,
+phy_init,       data, phy,      0x11000,   0x1000,
+recovery_app,   app,  factory,  0x20000,   0x100000,
+ota_0,          app,  ota_0,    0x120000,  0x170000,
+ota_1,          app,  ota_1,    0x290000,  0x170000,

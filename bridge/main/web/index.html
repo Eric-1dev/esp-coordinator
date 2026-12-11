@@ -34,6 +34,7 @@
 <nav class="tabs" role="tablist">
   <button class="tab is-active" data-tab="status" role="tab" aria-selected="true">Статус</button>
   <button class="tab" data-tab="network" role="tab" aria-selected="false">Настройки сети</button>
+  <button class="tab" data-tab="firmware" role="tab" aria-selected="false">Прошивка</button>
 </nav>
 
 <main>
@@ -80,8 +81,15 @@
       <p class="hint">Перезагрузка не сбрасывает настройки. Сброс удалит Wi-Fi и IP-конфигурацию.</p>
       <div class="actions">
         <button class="btn" id="restart-btn" type="button">Перезагрузить</button>
+        <button class="btn" id="radio-restart-btn" type="button">Перезагрузить радио</button>
         <button class="btn btn-danger" id="factory-btn" type="button">Сброс к заводским</button>
       </div>
+      <p class="hint">
+        «Перезагрузить радио» отправляет ESP32-H2 команду NCP_RESET по UART —
+        провода к кнопке RST не требуется. Wi-Fi и Zigbee-сеть сохраняются,
+        сопряжённые устройства не отвязываются; Zigbee2MQTT переподключится
+        автоматически.
+      </p>
     </article>
   </section>
 
@@ -163,6 +171,59 @@
       <button class="btn btn-primary btn-lg" id="save-btn" type="button">Сохранить и перезагрузить</button>
       <p class="hint">Устройство перезагрузится, TCP-сессия Zigbee2MQTT прервётся на несколько секунд.</p>
     </div>
+  </section>
+
+  <!-- ─────────────────────────── Прошивка ─────────────────────────── -->
+  <section class="panel" id="panel-firmware">
+    <article class="card">
+      <h2><span class="icon">⤓</span> Обновление прошивки</h2>
+      <p class="hint">
+        Загрузите образ приложения <code>build/zigbee-bridge.bin</code>
+        (не объединённый <code>factory.bin</code>). Устройство запишет его во
+        второй OTA-раздел, проверит и загрузится с него.
+      </p>
+
+      <label class="dropzone" id="ota-drop" for="ota-file">
+        <input type="file" id="ota-file" accept=".bin,application/octet-stream" hidden>
+        <span class="dropzone-icon" aria-hidden="true">⬆</span>
+        <span class="dropzone-title">Перетащите .bin сюда</span>
+        <span class="dropzone-sub">или нажмите, чтобы выбрать файл прошивки</span>
+      </label>
+
+      <div class="file-info" id="ota-file-info" hidden>
+        <div class="file-meta">
+          <div class="file-name mono" id="ota-file-name">—</div>
+          <div class="file-size" id="ota-file-size">—</div>
+        </div>
+        <button class="btn btn-ghost" id="ota-clear-btn" type="button">Убрать</button>
+      </div>
+
+      <div class="progress" id="ota-progress" hidden>
+        <div class="progress-bar" id="ota-progress-bar"></div>
+      </div>
+      <p class="hint" id="ota-progress-text" hidden></p>
+
+      <div class="actions">
+        <button class="btn btn-primary" id="ota-upload-btn" type="button" disabled>Прошить</button>
+      </div>
+
+      <p class="hint hint-warn">
+        Не отключайте питание во время прошивки. После записи устройство
+        перезагрузится автоматически, TCP-сессия Zigbee2MQTT прервётся на
+        несколько секунд. Радио (ESP32-H2) при этом не перепрошивается.
+      </p>
+    </article>
+
+    <article class="card">
+      <h2><span class="icon">◈</span> Текущая прошивка</h2>
+      <dl class="kv">
+        <div><dt>Версия</dt><dd id="ota-current-version">—</dd></div>
+        <div><dt>Запущенный раздел</dt><dd id="ota-running-partition" class="mono">—</dd></div>
+        <div><dt>Раздел для обновления</dt><dd id="ota-next-partition" class="mono">—</dd></div>
+        <div><dt>Размер OTA-слота</dt><dd id="ota-slot-size" class="mono">—</dd></div>
+        <div><dt>OTA доступно</dt><dd id="ota-available">—</dd></div>
+      </dl>
+    </article>
   </section>
 </main>
 

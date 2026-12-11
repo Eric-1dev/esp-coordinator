@@ -1,0 +1,38 @@
+# Recovery image for the ESP32-WROOM-32 bridge.
+#
+# The bootloader/partition table are built and flashed by the bridge project;
+# this project only produces the recovery application that is written to the
+# "recovery_app" (app,test) partition at 0x20000. It shares
+# ../bridge/partitions.csv so the partition API sees exactly the same layout as
+# the main firmware.
+CONFIG_IDF_TARGET="esp32"
+
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
+
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../bridge/partitions.csv"
+
+# Keep the bootloader options in sync with the bridge. This project's
+# bootloader is not part of the documented flashing flow, but if it is flashed
+# by mistake the recovery button keeps working.
+CONFIG_BOOTLOADER_APP_TEST=y
+CONFIG_BOOTLOADER_NUM_PIN_APP_TEST=32
+CONFIG_BOOTLOADER_APP_TEST_PIN_LOW=y
+CONFIG_BOOTLOADER_HOLD_TIME_GPIO=3
+
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+
+# Keep the recovery image small: it must fit in 1 MiB.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
+CONFIG_LOG_DEFAULT_LEVEL=2
+CONFIG_FREERTOS_HZ=1000
+
+# Small HTTP server + one AP client at a time is enough.
+CONFIG_LWIP_MAX_SOCKETS=8
+CONFIG_ESP_TASK_WDT_EN=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
+CONFIG_ESP_TASK_WDT_PANIC=y

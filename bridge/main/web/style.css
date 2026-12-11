@@ -496,6 +496,74 @@ input.mono { font-family: var(--mono); }
   font-size: 13px;
 }
 
+/* ── Firmware upload ────────────────────────────────────── */
+
+.dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  margin-top: 16px;
+  padding: 30px 20px;
+  text-align: center;
+  border: 1.5px dashed var(--line);
+  border-radius: 14px;
+  background: #0e141b;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.dropzone:hover,
+.dropzone.is-drag {
+  border-color: rgba(52, 211, 153, 0.6);
+  background: rgba(52, 211, 153, 0.06);
+}
+
+.dropzone-icon {
+  font-size: 26px;
+  line-height: 1;
+  color: var(--accent);
+}
+
+.dropzone-title { font-weight: 600; }
+.dropzone-sub { color: var(--muted); font-size: 12.5px; }
+
+.file-info {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card-2);
+}
+
+.file-meta { min-width: 0; }
+.file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-size { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+
+.progress {
+  height: 10px;
+  margin-top: 16px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: #0e141b;
+  overflow: hidden;
+}
+
+.progress-bar {
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #3ee0a6, var(--accent-2));
+  transition: width 0.15s ease;
+}
+
+.hint-warn { color: var(--warn); }
+
 /* ── Save bar ───────────────────────────────────────────── */
 
 .save-bar {

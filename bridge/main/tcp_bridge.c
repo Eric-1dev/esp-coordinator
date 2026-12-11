@@ -28,6 +28,20 @@ bool tcp_bridge_connected(void)
     return conn;
 }
 
+void tcp_bridge_disconnect(void)
+{
+    if (s_lock == NULL) {
+        return;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_client >= 0) {
+        /* The reader loop sees EOF/error, clears s_client and closes it. */
+        shutdown(s_client, SHUT_RDWR);
+    }
+    xSemaphoreGive(s_lock);
+}
+
 int tcp_bridge_send(const void *data, size_t len)
 {
     const uint8_t *p = data;

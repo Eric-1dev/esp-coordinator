@@ -1,0 +1,17 @@
+{
+    "idf.currentSetup": "C:\\esp\\v6.1.1\\esp-idf",
+    "idf.flashType": "UART",
+    "idf.port": "COM4",
+    // Flash only the app partition (idf.py app-flash). With
+    // partitions_recovery.csv (recovery_app = factory @ 0x20000) this always
+    // writes the recovery image to 0x20000. Never flash "all" here: that
+    // would overwrite the partition table with a factory-subtype copy and
+    // break CONFIG_BOOTLOADER_APP_TEST boot-by-button (it needs subtype test).
+    "idf.partitionToUse": "app",
+    "clangd.path": "C:\\Espressif\\tools\\esp-clang\\esp-20.1.1_20250829\\esp-clang\\bin\\clangd.exe",
+    "clangd.arguments": [
+      "--background-index",
+      "--query-driver=**",
+      "--compile-commands-dir=c:\\Work\\esp-coordinator\\recovery\\build"
+    ]
+  }

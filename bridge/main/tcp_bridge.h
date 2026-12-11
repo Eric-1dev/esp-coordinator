@@ -18,6 +18,9 @@ int tcp_bridge_send(const void *data, size_t len);
 
 bool tcp_bridge_connected(void);
 
+/** Close the current client (if any) so the host reconnects cleanly. */
+void tcp_bridge_disconnect(void);
+
 #ifdef __cplusplus
 }
 #endif

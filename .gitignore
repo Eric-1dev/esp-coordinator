@@ -1,3 +1,6 @@
 bridge/build/
 bridge/sdkconfig
 bridge/sdkconfig.old
+recovery/build/
+recovery/sdkconfig
+recovery/sdkconfig.old

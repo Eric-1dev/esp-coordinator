@@ -10,6 +10,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "radio_reset.h"
 #include "tcp_bridge.h"
 #include "uart_link.h"
 #include "web_ui.h"
@@ -53,6 +54,13 @@ void app_main(void)
     ESP_ERROR_CHECK(uart_link_init(CONFIG_BRIDGE_UART_TX,
                                    CONFIG_BRIDGE_UART_RX,
                                    CONFIG_BRIDGE_UART_BAUD));
+
+    /* Radio reset is done in software: the bridge injects NCP_RESET into the
+     * UART link, so no wire to the radio's RST/EN button is needed. */
+    esp_err_t rst_err = radio_reset_init();
+    if (rst_err != ESP_OK) {
+        ESP_LOGW(TAG, "radio reset init failed: %s", esp_err_to_name(rst_err));
+    }
 
     ESP_ERROR_CHECK(tcp_bridge_start((uint16_t)CONFIG_BRIDGE_TCP_PORT));
 
