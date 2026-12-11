@@ -1,0 +1,14 @@
+{
+    "idf.currentSetup": "C:\\esp\\v6.1.1\\esp-idf",
+    "idf.flashType": "UART",
+    "idf.port": "COM5",
+    "idf.customExtraVars": {
+        "IDF_TARGET": "esp32h2"
+    },
+    "clangd.path": "C:\\Espressif\\tools\\esp-clang\\esp-20.1.1_20250829\\esp-clang\\bin\\clangd.exe",
+    "clangd.arguments": [
+      "--background-index",
+      "--query-driver=**",
+      "--compile-commands-dir=c:\\Work\\esp-coordinator\\radio\\build"
+    ]
+}

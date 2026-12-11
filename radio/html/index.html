@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ESP-Coordinator Flasher (ZBOSS NCP)</title>
+    <link rel="icon" type="image/png" href="busware.png">
+    <style>
+        :root {
+            --primary: #2563eb;
+            --primary-hover: #1d4ed8;
+            --bg: #f8fafc;
+            --card-bg: #ffffff;
+            --text: #1e293b;
+            --border: #e2e8f0;
+            --danger: #ef4444;
+            --success: #22c55e;
+        }
+        body { 
+            font-family: system-ui, -apple-system, sans-serif; 
+            background-color: var(--bg); 
+            color: var(--text); 
+            margin: 0; 
+            padding: 20px; 
+            display: flex; 
+            flex-direction: column; 
+            align-items: center; 
+            position: relative;
+        }
+        .container { 
+            width: 100%; 
+            max-width: 800px; 
+            background: var(--card-bg); 
+            padding: 2rem; 
+            border-radius: 8px; 
+            box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1); 
+            position: relative;
+        }
+        .lang-switch {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            display: flex;
+            gap: 5px;
+        }
+        .lang-switch a {
+            text-decoration: none;
+            padding: 4px 8px;
+            border: 1px solid var(--border);
+            border-radius: 4px;
+            color: var(--text);
+            background: var(--bg);
+            font-size: 12px;
+            font-weight: bold;
+        }
+        .lang-switch a.active {
+            background: var(--primary);
+            color: white;
+            border-color: var(--primary);
+        }
+        .lang-switch a:hover:not(.active) {
+            background: #e2e8f0;
+        }
+        .header {
+            display: flex;
+            align-items: center;
+            gap: 20px;
+            margin-bottom: 20px;
+            padding-bottom: 20px;
+            border-bottom: 1px solid var(--border);
+        }
+        .header img {
+            max-width: 150px;
+        }
+        .header-text {
+            flex-grow: 1;
+        }
+        h1 { margin: 0 0 10px 0; font-size: 24px;}
+        h2 { font-size: 18px; color: #475569; margin-top: 20px;}
+        .flasher-box {
+            background: #f1f5f9;
+            padding: 20px;
+            border-radius: 8px;
+            text-align: center;
+            margin: 20px 0;
+            border: 1px dashed #cbd5e1;
+        }
+        .info-box {
+            background: #e0f2fe;
+            border-left: 4px solid var(--primary);
+            padding: 15px;
+            border-radius: 0 4px 4px 0;
+            margin-bottom: 20px;
+            font-size: 14px;
+            line-height: 1.5;
+        }
+        ul { margin-top: 5px; padding-left: 20px; }
+        li { margin-bottom: 5px; }
+        
+        esp-web-install-button {
+            margin-top: 10px;
+        }
+
+        /* Coordinator info card */
+        .info-section {
+            margin: 30px 0 20px 0;
+            background: #f1f5f9;
+            border-radius: 8px;
+            padding: 20px;
+            border: 1px solid var(--border);
+        }
+        .info-section h3 { margin-top: 0; }
+        .info-actions {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            justify-content: center;
+            margin-top: 12px;
+        }
+        .info-actions button,
+        .info-actions label {
+            padding: 10px 15px;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-weight: bold;
+            font-size: 14px;
+        }
+        .btn-primary   { background: var(--primary); }
+        .btn-secondary { background: #64748b; }
+        .btn-danger    { background: var(--danger); }
+        .btn-success   { background: var(--success); }
+        #info-card {
+            display: none;
+            grid-template-columns: max-content 1fr;
+            gap: 4px 18px;
+            background: white;
+            padding: 14px 18px;
+            border-radius: 6px;
+            margin-top: 14px;
+            font-size: 14px;
+        }
+        #info-card .label   { color: #64748b; font-weight: 600; }
+        #info-card .value   { color: #1e293b; font-family: ui-monospace, monospace; word-break: break-all; }
+        #info-status-line {
+            margin-top: 14px;
+            padding: 10px 14px;
+            border-radius: 4px;
+            font-size: 14px;
+            display: none;
+        }
+        #info-status-line.uptodate { background: #dcfce7; color: #166534; border-left: 4px solid var(--success); }
+        #info-status-line.outdated { background: #fef3c7; color: #78350f; border-left: 4px solid #d97706; }
+        #info-status-line.factory  { background: #e0f2fe; color: #075985; border-left: 4px solid var(--primary); }
+        #info-flash-wrap { display: none; margin-top: 12px; text-align: center; }
+
+        /* Post-restore reboot-wait modal */
+        #reboot-modal {
+            display: none;
+            position: fixed;
+            top: 0; left: 0; right: 0; bottom: 0;
+            background: rgba(15, 23, 42, 0.55);
+            z-index: 9999;
+            align-items: center;
+            justify-content: center;
+        }
+        .reboot-modal-card {
+            background: white;
+            padding: 30px 40px;
+            border-radius: 10px;
+            min-width: 320px;
+            text-align: center;
+            box-shadow: 0 12px 32px rgb(0 0 0 / 0.25);
+        }
+        .reboot-modal-card h3 { margin: 0 0 10px 0; font-size: 20px; color: #1e293b; }
+        .reboot-modal-card p  { color: #475569; font-size: 14px; margin: 0 0 16px 0; }
+        .reboot-spinner {
+            margin: 12px auto;
+            width: 44px; height: 44px;
+            border: 4px solid #e2e8f0;
+            border-top-color: var(--primary);
+            border-radius: 50%;
+            animation: reboot-spin 0.9s linear infinite;
+        }
+        @keyframes reboot-spin { to { transform: rotate(360deg); } }
+        #reboot-modal-countdown {
+            font-size: 28px;
+            font-weight: 700;
+            color: var(--primary);
+            margin-top: 8px;
+            font-variant-numeric: tabular-nums;
+        }
+    </style>
+    <style>
+        /* Release notes */
+        details.release-notes {
+            margin: 25px 0 10px 0;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            background: #f8fafc;
+        }
+        details.release-notes > summary {
+            cursor: pointer;
+            padding: 12px 16px;
+            font-weight: 600;
+            font-size: 15px;
+            color: #334155;
+            list-style: none;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        details.release-notes > summary::-webkit-details-marker { display: none; }
+        details.release-notes > summary::after {
+            content: "▾";
+            color: #94a3b8;
+            transition: transform 0.15s;
+        }
+        details.release-notes[open] > summary::after { transform: rotate(180deg); }
+        .release-notes-body {
+            padding: 0 16px 16px 16px;
+            font-size: 14px;
+            line-height: 1.55;
+            color: #334155;
+            max-height: 450px;
+            overflow-y: auto;
+        }
+        .release-notes-body h2 { font-size: 16px; margin-top: 18px; }
+        .release-notes-body h3 { font-size: 14px; margin-top: 14px; color: #1e293b; }
+        .release-notes-body code {
+            background: #e2e8f0;
+            padding: 1px 5px;
+            border-radius: 3px;
+            font-size: 12px;
+        }
+        .release-notes-body pre {
+            background: #1e293b;
+            color: #f8fafc;
+            padding: 10px;
+            border-radius: 4px;
+            font-size: 12px;
+            overflow-x: auto;
+        }
+        .release-notes-body pre code { background: transparent; padding: 0; color: inherit; }
+        .release-notes-body ul { padding-left: 20px; }
+        .release-notes-body a { color: var(--primary); }
+        .release-notes-meta {
+            padding: 0 16px 8px 16px;
+            font-size: 12px;
+            color: #64748b;
+        }
+
+        /* Collapsible transfer-image section (advanced/optional) */
+        details.transfer-box {
+            margin: 40px 0 20px 0;
+            background: #fffbeb;
+            border: 1px solid #fcd34d;
+            border-radius: 8px;
+        }
+        details.transfer-box > summary {
+            cursor: pointer;
+            padding: 15px 20px;
+            font-weight: 600;
+            font-size: 16px;
+            color: #78350f;
+            list-style: none;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        details.transfer-box > summary::-webkit-details-marker { display: none; }
+        details.transfer-box > summary::after {
+            content: "▾";
+            color: #d97706;
+            transition: transform 0.15s;
+        }
+        details.transfer-box[open] > summary::after { transform: rotate(180deg); }
+        .transfer-box-body {
+            padding: 0 20px 20px 20px;
+            text-align: center;
+        }
+    </style>
+    <!-- ESP Web Tools -->
+    <script type="module" src="https://unpkg.com/esp-web-tools@10.5.2/dist/web/install-button.js?module"></script>
+    <!-- Markdown renderer for release notes -->
+    <script src="https://cdn.jsdelivr.net/npm/marked@13/marked.min.js"></script>
+</head>
+<body>
+
+<div class="container">
+    <div class="lang-switch">
+        <a href="index.html" class="active">EN</a>
+        <a href="index_de.html">DE</a>
+    </div>
+
+    <div class="header">
+        <img src="busware.png" alt="Busware Logo">
+        <div class="header-text">
+            <h1>ESP-Coordinator (ZBOSS NCP)</h1>
+            <div style="font-size: 14px; color: #64748b;">
+                <strong>Version:</strong> <span id="firmware-version">loading…</span><br>
+                <strong>Hardware:</strong> ESP32-C6 / ESP32-C5 / ESP32-H2<br>
+                <strong>Purpose:</strong> Zigbee Coordinator firmware for Z2M<br>
+                <strong>Source:</strong> <a href="https://github.com/tostmann/esp-coordinator" target="_blank" style="color: var(--primary); text-decoration: none;">GitHub Repository</a><br>
+                <strong>Support:</strong> if this firmware is useful to you, consider a donation &mdash; <a href="https://paypal.me/busware" target="_blank" style="color: var(--primary); text-decoration: none;">paypal.me/busware</a> &#9749;
+            </div>
+        </div>
+    </div>
+
+    <div class="info-box">
+        <strong>Information:</strong>
+        This tool flashes the latest factory firmware (version shown above) directly via your browser onto your ESP32-C6, ESP32-C5 or ESP32-H2.
+        The flasher auto-detects the chip and serves the matching image; it verifies that the connected device is a supported chip (<b>ESP32-C6</b>, <b>ESP32-C5</b> or <b>ESP32-H2</b>).
+    </div>
+
+    <div class="info-box" style="background:#fffbeb; border-left-color:#d97706;">
+        🧪 <strong>Experimental — coordinator on WiFi instead of USB:</strong>
+        try the <a href="coex/" style="color:#b45309; font-weight:bold;">native WiFi-Coex build</a> (<b>ESP32-C6 only</b>) — the ESP32-C6 joins your WiFi itself and serves the NCP over TCP (no USB host, no ser2net/socat bridge). It's a testground build; feedback welcome on <a href="https://github.com/tostmann/esp-coordinator/discussions/1" target="_blank" style="color:#b45309;">Discussion #1</a>. <span style="color:#92400e;">(The C5's dual-band WiFi does not help coexistence — one 1T1R radio, time-shared; the C5 is supported for the USB/UART build above. The ESP32-H2 has no WiFi at all, so it is USB/UART only.)</span>
+    </div>
+
+    <div class="info-box" style="background:#eff6ff; border-left-color:#2563eb;">
+        🌐 <strong>New — a coordinator that lives on your network, not on your USB port:</strong>
+        Espressif's <b>ESP Thread Border Router / Zigbee Gateway board</b> (ESP32-S3 + ESP32-H2, ~10 USD) runs this same coordinator firmware on its H2 while the S3 bridges it to a TCP port over Ethernet or WiFi &mdash; Zigbee2MQTT connects with <code>port: tcp://&lt;gateway-ip&gt;:2329</code>. One click flashes both chips.
+        <a href="../cdc2net/zbgw/" style="color:#1d4ed8; font-weight:bold;">Open the ESP Zigbee-Gateway flasher →</a>
+        <span style="color:#475569;">(Different board, different flasher &mdash; the images on this page are for single-chip C6 / C5 / H2 sticks.)</span>
+    </div>
+
+    <details class="release-notes" id="release-notes">
+        <summary>Release notes</summary>
+        <div class="release-notes-meta" id="release-notes-meta">loading…</div>
+        <div class="release-notes-body" id="release-notes-body">loading…</div>
+    </details>
+
+    <div class="flasher-box">
+        <h3 style="margin-top:0;">1. Connect your device via USB</h3>
+        <p style="font-size: 14px; color: #475569;">Click the button below, select your serial port (e.g., USB JTAG/serial debug unit) and start the flash process.</p>
+        
+        <!-- manifest.json offers three builds: chipFamily "ESP32-C6" + "ESP32-C5" + "ESP32-H2"; esp-web-tools picks by detected chip -->
+        <esp-web-install-button manifest="manifest.json"></esp-web-install-button>
+        <div style="margin-top: 10px; font-size: 12px; color: #94a3b8;">
+            Supported browsers: Chrome, Edge, Opera. (Safari/Firefox do not fully support WebSerial yet).
+        </div>
+    </div>
+
+    <h2>2. Zigbee2MQTT (Z2M) Setup</h2>
+    <p style="font-size: 14px; line-height: 1.6;">
+        Once flashing is complete, the coordinator can be integrated into Zigbee2MQTT.
+        Adjust your <code>configuration.yaml</code> (located at `zigbee2mqtt/data/`) as follows:
+    </p>
+    
+    <pre style="background: #1e293b; color: #f8fafc; padding: 15px; border-radius: 6px; font-size: 13px; overflow-x: auto;">
+serial:
+  # Replace this path with your actual USB path
+  port: /dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_...
+  # Mandatory for the ESP32 ZBOSS firmware:
+  adapter: zboss
+
+advanced:
+  # Transmit Power - Optional
+  transmit_power: 20
+</pre>
+
+    <div style="background: #f0f9ff; border-left: 4px solid #0ea5e9; padding: 12px 16px; border-radius: 4px; margin-top: 16px; font-size: 13px; line-height: 1.5; color: #1e293b;">
+        <b>Optional: matching Docker image.</b> For seamless coordinator backup/restore (the same NVRAM image used by the Backup/Restore buttons in section 3 below), there is a community-maintained Z2M image that ships the ZBOSS-NCP extensions pre-applied:
+        <pre style="background: transparent; padding: 8px 0 0 0; margin: 6px 0 0 0; color: #0c4a6e; font-size: 12px; overflow-x: auto;">image: ghcr.io/tostmann/zigbee2mqtt-esp32:latest</pre>
+        The standard <code>koenkk/zigbee2mqtt</code> image works perfectly fine too — you just won't get the raw-NVRAM blob captured into <code>coordinator_backup.json</code>. See <a href="https://github.com/tostmann/esp-coordinator/blob/master/ZIGBEE2MQTT.md" target="_blank">ZIGBEE2MQTT.md</a> for details.
+    </div>
+
+    <div style="font-size: 13px; color: #64748b; line-height: 1.5; margin-top: 20px;">
+        <b>Important Notes:</b><br>
+        • The firmware is optimized for maximum stability using the <b>ZBOSS</b> protocol.<br>
+        • If Z2M reports "Port is busy" during startup, ensure no other services (like ModemManager) are blocking the port.<br>
+        • Zigbee2MQTT is the recommended host stack. Home Assistant ZHA is experimental — see the <a href="https://github.com/tostmann/esp-coordinator#home-assistant-zha-experimental" target="_blank">GitHub README</a> for current status.
+    </div>
+
+    <div class="info-section">
+        <h3>3. Coordinator (already flashed) — Identify, Backup, Restore</h3>
+        <p style="font-size: 14px; color: #475569; margin: 6px 0 0 0;">
+            For a stick that already has the firmware: connect via USB and click <strong>Identify</strong> to read the live network state, firmware version, IEEE address and paired-device count. Below, you can then back up the network as a Z2M-compatible <code>coordinator_backup.json</code>, restore from one, or — if the firmware is outdated or the chip is factory-fresh — flash the latest firmware. <strong>Reset device</strong> restarts the chip and identifies it again — use it if Identify fails right after flashing; the page never resets a connected coordinator on its own.
+        </p>
+
+        <div class="info-actions">
+            <button class="btn-primary" onclick="identifyCoordinator()">Identify connected device</button>
+            <button class="btn-secondary" onclick="resetCoordinator()">Reset device</button>
+        </div>
+
+        <div id="info-card">
+            <div class="label">Firmware</div>      <div class="value" id="info-fw">—</div>
+            <div class="label">NCP</div>           <div class="value" id="info-coord">—</div>
+            <div class="label">Stack / Protocol</div>  <div class="value" id="info-stack">—</div>
+            <div class="label">IEEE</div>          <div class="value" id="info-ieee">—</div>
+            <div class="label">Role</div>          <div class="value" id="info-role">—</div>
+            <div class="label">Network</div>       <div class="value" id="info-joined">—</div>
+            <div class="label">PAN ID</div>        <div class="value" id="info-pan">—</div>
+            <div class="label">Ext PAN ID</div>    <div class="value" id="info-extpan">—</div>
+            <div class="label">Channel</div>       <div class="value" id="info-channel">—</div>
+            <div class="label">Paired devices</div><div class="value" id="info-devices">—</div>
+            <div class="label">Frame counter</div> <div class="value" id="info-fc">—</div>
+        </div>
+
+        <div id="info-status-line"></div>
+
+        <div id="info-flash-wrap">
+            <esp-web-install-button manifest="manifest.json">
+                <button slot="activate" id="info-flash-btn" class="btn-success" style="padding: 10px 18px; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; font-size: 14px; color: white;">Flash latest firmware</button>
+            </esp-web-install-button>
+        </div>
+
+        <div class="info-actions">
+            <button class="btn-primary" onclick="doBackup()">Download backup (JSON)</button>
+            <label class="btn-secondary" id="restoreLabel">
+                <span id="restoreText">Select backup file</span>
+                <input type="file" id="restoreFile" accept=".json,.bin,application/json" style="display: none;" onchange="document.getElementById('restoreLabel').style.background='var(--success)'; document.getElementById('restoreText').innerText='File selected';">
+            </label>
+            <button class="btn-danger" onclick="doRestore()">Restore to ESP32</button>
+        </div>
+
+        <div style="background: #fef2f2; color: #991b1b; padding: 8px 12px; border-radius: 4px; font-size: 13px; margin-top: 12px; border-left: 4px solid #ef4444;">
+            <strong>⚠️ Stale snapshots</strong> can trigger replay-protection rejection on individual end-devices if their on-air frame counter has advanced past the captured value. Take a fresh backup before any hardware migration.
+        </div>
+
+        <div id="progress" style="margin-top: 12px; font-weight: bold; display: none; color: var(--primary);"></div>
+        <pre id="log" style="margin-top: 12px; text-align: left; background: #1e293b; color: #f8fafc; padding: 10px; border-radius: 4px; font-size: 12px; max-height: 150px; overflow-y: auto; white-space: pre-wrap;"></pre>
+    </div>
+</div>
+
+<div id="reboot-modal">
+    <div class="reboot-modal-card">
+        <h3 id="reboot-modal-title">Chip is rebooting…</h3>
+        <p id="reboot-modal-msg">Waiting for the device to re-enumerate over USB.</p>
+        <div class="reboot-spinner" id="reboot-modal-spinner"></div>
+        <div id="reboot-modal-countdown">…</div>
+        <div id="reboot-modal-button-wrap" style="display: none; margin-top: 8px;">
+            <button onclick="modalRefreshAndIdentify()" class="btn-success" style="padding: 10px 22px; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; font-size: 14px; color: white;">Refresh now</button>
+        </div>
+    </div>
+</div>
+
+<script src="zboss_backup.js"></script>
+<script>
+    // Populate firmware version + release notes from the latest GitHub release.
+    // Keeps the landing page in sync with the upstream repo without manual edits
+    // on each release. Falls back gracefully to the bundled manifest version if
+    // the GitHub API is unreachable (rate-limited, offline, etc.).
+    (async function () {
+        const versionEl = document.getElementById("firmware-version");
+        const metaEl = document.getElementById("release-notes-meta");
+        const bodyEl = document.getElementById("release-notes-body");
+
+        async function readManifestVersion() {
+            try {
+                const m = await fetch("manifest.json", { cache: "no-store" });
+                if (!m.ok) return null;
+                const json = await m.json();
+                return json.version || null;
+            } catch (_) { return null; }
+        }
+
+        try {
+            const r = await fetch(
+                "https://api.github.com/repos/tostmann/esp-coordinator/releases/latest",
+                { headers: { "Accept": "application/vnd.github+json" } }
+            );
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            const rel = await r.json();
+            const tag = rel.tag_name || "(unknown)";
+            const published = rel.published_at
+                ? new Date(rel.published_at).toISOString().slice(0, 10)
+                : "(date unknown)";
+            const url = rel.html_url || "#";
+
+            versionEl.textContent = tag;
+            metaEl.innerHTML =
+                "Released " + published +
+                " · <a href=\"" + url + "\" target=\"_blank\">View on GitHub</a>";
+
+            // Render markdown body. marked is loaded from CDN; if it failed to
+            // load, fall back to plain text inside a <pre>.
+            if (typeof marked !== "undefined" && rel.body) {
+                bodyEl.innerHTML = marked.parse(rel.body);
+                // Open external links in a new tab.
+                bodyEl.querySelectorAll("a[href^=\"http\"]").forEach(function (a) {
+                    a.target = "_blank";
+                    a.rel = "noopener";
+                });
+            } else if (rel.body) {
+                const pre = document.createElement("pre");
+                pre.textContent = rel.body;
+                bodyEl.replaceChildren(pre);
+            } else {
+                bodyEl.textContent = "(no release notes)";
+            }
+        } catch (e) {
+            // GitHub API failed (offline, rate-limited, repo private, etc.) —
+            // show the manifest version and hide the release-notes section.
+            const fallback = await readManifestVersion();
+            versionEl.textContent = fallback || "(unknown)";
+            const detail = document.getElementById("release-notes");
+            if (detail) detail.style.display = "none";
+        }
+    })();
+</script>
+</body>
+</html>
