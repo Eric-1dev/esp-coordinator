@@ -120,7 +120,10 @@ static void led_task(void*) {
 }
 
 void status_led::start() {
-    nvs_load();
+    // NOTE: no nvs_load() here -- status_led::start() runs before
+    // nvs_flash_init() in app::init(), so the persisted enable flag is
+    // loaded later from status_led::nvs_ready(). Until then the build
+    // default applies (boot/safe-mode patterns stay visible).
     gpio_num_t pin = (gpio_num_t)CONFIG_NCP_STATUS_LED_GPIO;
 
     rmt_tx_channel_config_t cfg = {};
@@ -172,6 +175,13 @@ void status_led::start() {
     ESP_LOGI(TAG, "WS2812 status LED on GPIO%d", pin);
 }
 
+void status_led::nvs_ready() {
+    // Called from app::init() right after nvs_flash_init(): apply the
+    // persisted user choice. From here on the LED task goes dark on the
+    // next tick if the flag was disabled before the reboot.
+    nvs_load();
+}
+
 uint8_t status_led::set_mode(uint8_t mode) {
     uint8_t v;
     switch (mode) {
@@ -193,6 +203,7 @@ uint8_t status_led::enabled() {
 #else  // !CONFIG_NCP_STATUS_LED
 
 void status_led::start() {}
+void status_led::nvs_ready() {}
 
 // Compiled-out LED: accept mode 2 (=build default, i.e. nothing) as a no-op
 // success and report 0; hosts query GET_BUILD_INFO bit3 to know the LED

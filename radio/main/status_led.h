@@ -29,6 +29,11 @@ namespace status_led {
 // the LED already reflects the boot. No-op when NCP_STATUS_LED is off.
 void start();
 
+// Apply the NVS-persisted enable flag. Call once from app::init() right
+// after nvs_flash_init() (NVS must be mounted; start() runs before that).
+// No-op when NCP_STATUS_LED is off.
+void nvs_ready();
+
 // Runtime enable/disable (SET_LED 0x009F). The choice is persisted in NVS
 // and survives reboot; returns the effective state after the call.
 // mode: 0 = off, 1 = on, 2 = revert to the build default (CONFIG_NCP_STATUS_LED).
