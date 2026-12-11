@@ -45,4 +45,13 @@ void mark_zboss_alive();
 // Called from the NCP_RESET path before the restart.
 void clear();
 
+// Current consecutive early-boot failure count (0 = healthy). Stack-free:
+// readable from GET_DIAGNOSTICS including boot-guard safe mode.
+uint8_t failure_count();
+
+// True once ZBOSS reached SKIP_STARTUP this boot (mark_zboss_alive ran).
+// Stack-free; lets GET_DIAGNOSTICS and the status LED tell "booting" from
+// "up" without touching the stack.
+bool zboss_alive();
+
 }  // namespace boot_guard

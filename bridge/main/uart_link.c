@@ -1,4 +1,4 @@
-#include "uart_link.h"
+﻿#include "uart_link.h"
 
 #include <stdatomic.h>
 
@@ -9,6 +9,7 @@
 #include "freertos/task.h"
 
 #include "tcp_bridge.h"
+#include "stats.h"
 
 #define UART_PORT   UART_NUM_1
 #define UART_RX_BUF 8192
@@ -31,11 +32,13 @@ static void uart_rx_task(void *arg)
         }
 
         atomic_fetch_add(&s_rx_bytes, (unsigned)n);
+        traffic_note_rx((unsigned)n);
 
         /* No client: keep draining the radio so its UART never backs up.
          * Z2M re-syncs via NCP queries/backup after (re)connect. */
         if (tcp_bridge_send(buf, n) < 0) {
             atomic_fetch_add(&s_dropped_bytes, (unsigned)n);
+            traffic_note_dropped((unsigned)n);
         }
     }
 }

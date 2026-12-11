@@ -11,6 +11,7 @@
 #include "esp_attr.h"
 #include <nvs.h>
 #include <stdint.h>
+#include <atomic>
 // NOTE: deliberately NOT including esp_zigbee_core.h — referencing any of its
 // symbols (e.g. esp_zb_set_primary_network_channel_set) pulls in
 // esp_zigbee_core.c.obj from libesp_zb_api.zczr.a, which redefines our own
@@ -428,6 +429,23 @@ void zb_ncp::on_rx_data(const void* data,size_t size) {
 			// a wedged stick may be choking on.
 			cmd_handle<NCP_RESET>::process(cmd, buf, len);
 			break;
+		case GET_BUILD_INFO:
+			// Stack-free (esp_app_desc + sdkconfig macros + version macros).
+			// Serving build info in safe mode lets a remote operator confirm
+			// WHICH image is running before deciding on NCP_RESET options.
+			cmd_handle<GET_BUILD_INFO>::process(cmd, buf, len);
+			break;
+		case GET_DIAGNOSTICS:
+			// Stack-free (uptime, reset reason, boot-guard breadcrumb,
+			// transport counters, heap). The whole point: diagnose a mute
+			// stick remotely, without physical access.
+			cmd_handle<GET_DIAGNOSTICS>::process(cmd, buf, len);
+			break;
+		case SET_LED:
+			// Stack-free (RMT + NVS): toggling the status LED is also a
+			// diagnostic in itself ("blink so I can find the stick").
+			cmd_handle<SET_LED>::process(cmd, buf, len);
+			break;
 		default: {
 			uint8_t outdata[2+sizeof(zb_ncp::cmd_t)];
 			zb_ncp::cmd_t* out_cmd = reinterpret_cast<zb_ncp::cmd_t*>(outdata);
@@ -626,6 +644,14 @@ void zb_ncp::request_watchdog_tick() {
     }
 }
 
+// Coarse network state (see zb_ncp.h). Written only from zboss_signal_handler
+// below (ZBOSS task), read lock-free by GET_DIAGNOSTICS and the status LED.
+static std::atomic<uint8_t> s_net_state{0};
+
+uint8_t zb_ncp::net_state() {
+    return s_net_state.load(std::memory_order_relaxed);
+}
+
 void zb_ncp::send_boot_ready_frame() {
     static const uint8_t boot_ready_frame[] = {
         0xDE, 0xAD,             // signature
@@ -742,6 +768,9 @@ extern "C" void zboss_signal_handler(zb_uint8_t param)
     case ZB_BDB_SIGNAL_DEVICE_REBOOT:
         if (success) {
             ESP_LOGI(TAG, "Device reboot complete");
+            // Network resumed from NVRAM (or freshly formed and started) —
+            // the coarse "network is up" marker for GET_DIAGNOSTICS / LED.
+            s_net_state.store(1, std::memory_order_relaxed);
             //zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_NETWORK_FORMATION);
         } else {
             ESP_LOGE(TAG, "Failed to initialize Zigbee stack (status: %d)", status);
@@ -764,6 +793,7 @@ extern "C" void zboss_signal_handler(zb_uint8_t param)
     case ZB_ZDO_SIGNAL_LEAVE: {
         auto parameters = ZB_ZDO_SIGNAL_GET_PARAMS(sg_p,const zb_zdo_signal_leave_params_t);
         ESP_LOGD(TAG,"ZB_ZDO_SIGNAL_LEAVE %02x",int(parameters->leave_type));
+        s_net_state.store(0, std::memory_order_relaxed);
         //esp_ncp_noti_input(NWK_LEAVE_IND,parameters,sizeof(zb_zdo_signal_leave_params_t));
     }    break;
     case ZB_ZDO_SIGNAL_ERROR:
@@ -824,6 +854,7 @@ extern "C" void zboss_signal_handler(zb_uint8_t param)
         ESP_LOGD(TAG,"ZB_BDB_SIGNAL_FORMATION");
         zb_ncp::cmd_handle<NWK_FORMATION>::response(status);
         if (success) {
+            s_net_state.store(1, std::memory_order_relaxed);
             // BOOT-1: the steering kick that used to follow a successful
             // formation opened the fresh network for 180 s without any host
             // command (esp-zigbee standalone-example pattern, wrong for an

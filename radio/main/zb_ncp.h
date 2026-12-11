@@ -81,6 +81,13 @@ public:
 	// device can't saturate the shared 16-slot table into network-wide stalls.
 	static void request_watchdog_tick();
 
+	// Coarse network state for GET_DIAGNOSTICS / the status LED: 1 once the
+	// stack reports a running network (DEVICE_FIRST_START / DEVICE_REBOOT /
+	// successful NWK_FORMATION), 0 again on LEAVE. Written only from
+	// zboss_signal_handler (ZBOSS task), read lock-free. Stack-free accessor —
+	// safe to call in boot-guard safe mode (where it is simply 0).
+	static uint8_t net_state();
+
 	// Intercept hook for malformed ZDP Simple_Desc_rsp frames. The ZBOSS
 	// stack parser (libzboss_stack.zczr.a) does a strict
 	//     frame_length == declared_simple_desc_length

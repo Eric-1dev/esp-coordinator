@@ -5,6 +5,7 @@
 #include "esp_timer.h"
 #include "app.h"
 #include "boot_guard.h"
+#include "status_led.h"
 #include "sdkconfig.h"
 #include "driver/gpio.h"
 #include "esp_rom_sys.h"
@@ -56,6 +57,7 @@ RTC_NOINIT_ATTR static uint32_t g_boot_breadcrumb;
 namespace boot_guard {
 
 static bool s_safe_mode = false;
+static bool s_zboss_alive = false;
 static esp_timer_handle_t s_deadline = nullptr;
 
 static void deadline_cb(void*)
@@ -123,6 +125,7 @@ bool safe_mode()
 void mark_zboss_alive()
 {
     g_boot_breadcrumb = BOOT_BC_MAGIC | 0u;
+    s_zboss_alive = true;
     if (s_deadline) {
         esp_timer_stop(s_deadline);
     }
@@ -131,6 +134,19 @@ void mark_zboss_alive()
 void clear()
 {
     g_boot_breadcrumb = BOOT_BC_MAGIC | 0u;
+}
+
+uint8_t failure_count()
+{
+    if ((g_boot_breadcrumb & BOOT_BC_MAGIC_MASK) != BOOT_BC_MAGIC) {
+        return 0;   // power-on garbage — not a counted failure streak
+    }
+    return (uint8_t)(g_boot_breadcrumb & 0xFFu);
+}
+
+bool zboss_alive()
+{
+    return s_zboss_alive;
 }
 
 }  // namespace boot_guard
@@ -259,6 +275,7 @@ extern "C" void app_main(void)
     ESP_LOGI("BOOT", "reset reason: %d", (int)esp_reset_reason());
 
     boot_guard::init();
+    status_led::start();
     handle_pending_erase();
 #if CONFIG_IDF_TARGET_ESP32C6
 #if CONFIG_NCP_XIAO_EXT_ANTENNA

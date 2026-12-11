@@ -22,6 +22,7 @@
 | `main/tcp_bridge.c` | TCP-сервер :6638, один клиент, `TCP_NODELAY`, keepalive |
 | `main/uart_link.c` | UART1 8N1, RX-задача, счётчики байт |
 | `main/radio_reset.c` | программный сброс ESP32-H2 командой `NCP_RESET` по UART |
+| `main/radio_led.c` | управление статусным LED радио командой `SET_LED` (0x009F) по UART |
 | `main/Kconfig.projbuild` | порт, пины UART, baud, hostname, канал AP |
 | `partitions.csv` | `recovery_app` (`app,test`) + два OTA-слота `ota_0`/`ota_1`, без factory |
 | `../recovery/` | отдельный проект аварийной прошивки для партиции `recovery_app` |
@@ -87,7 +88,9 @@ DNS. Дальше значения можно поправить и сохран
 
 | Метод | Путь | Назначение |
 |---|---|---|
-| GET | `/api/status` | состояние Wi-Fi, IP, RSSI, TCP, UART, heap, uptime |
+| GET | `/api/status` | состояние Wi-Fi, IP, RSSI, TCP (+адрес/время клиента, TCP RX/TX), UART, heap, uptime |
+| GET | `/api/events` | журнал событий (последние 32: подключения Zigbee2MQTT, OTA, запуск), вкладка «События» |
+| GET | `/api/history` | история нагрузки: байты/мин (rx/tx/dropped) за последние 6 ч, вкладка «Нагрузка» |
 | GET | `/api/config` | сохранённый SSID и IP-режим (без пароля) |
 | POST | `/api/config` | сохранить настройки и перезагрузиться |
 | GET | `/api/scan` | список сетей 2.4 ГГц |
@@ -95,7 +98,9 @@ DNS. Дальше значения можно поправить и сохран
 | POST | `/api/restart` | перезагрузка |
 | POST | `/api/factory-reset` | стереть NVS и перезагрузиться |
 | POST | `/api/radio/restart` | сбросить ESP32-H2 командой `NCP_RESET` по UART |
+| POST | `/api/radio/led` | включить/выключить статусный LED радио: `on=1` / `on=0` (SET_LED 0x009F, выбор сохраняется в радио) |
 | POST | `/api/ota` | тело запроса — образ приложения (`build/zigbee-bridge.bin`) |
+| POST | `/api/ota/rollback` | переключить загрузку на предыдущий раздел (если в нём проверенный образ) и перезагрузиться |
 
 Конфиг принимается как `application/x-www-form-urlencoded`.
 `password_keep=1` означает «оставить сохранённый пароль».

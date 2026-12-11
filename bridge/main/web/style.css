@@ -664,3 +664,103 @@ footer {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ── Traffic chart ───────────────────────────────────────── */
+
+.chart {
+  background: var(--bg-soft);
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  padding: 8px;
+  margin: 12px 0;
+}
+
+.chart svg {
+  display: block;
+  width: 100%;
+  height: 160px;
+}
+
+.chart-legend {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.legend-swatch {
+  display: inline-block;
+  width: 14px;
+  height: 3px;
+  border-radius: 2px;
+}
+
+.sw-rx { background: var(--accent); }
+.sw-tx { background: var(--warn); }
+.sw-drop { background: var(--danger); width: 4px; height: 10px; }
+
+.chart-tools {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 10px;
+}
+
+.chart-tools .check { margin-top: 0; }
+.chart-tools .btn { padding: 5px 12px; font-size: 12.5px; }
+
+.chart-tip {
+  position: absolute;
+  top: 14px;
+  min-width: 110px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: rgba(16, 22, 29, 0.95);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.4);
+  font-size: 12px;
+  line-height: 1.5;
+  pointer-events: none;
+  z-index: 5;
+  white-space: nowrap;
+}
+
+.chart-tip .legend-swatch { margin-right: 4px; }
+
+/* ── Events log ─────────────────────────────────────────── */
+
+.event-list {
+  margin-top: 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  background: var(--bg-soft);
+  max-height: 480px;
+  overflow-y: auto;
+}
+
+.event-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 13.5px;
+}
+
+.event-row:last-child { border-bottom: 0; }
+
+.ev-icon { flex: none; width: 18px; text-align: center; color: var(--muted); }
+.ev-detail { flex: 1 1 auto; overflow-wrap: anywhere; }
+.ev-time { flex: none; color: var(--muted); font-size: 12px; }
+
+.event-row.ev-ok .ev-icon { color: var(--accent); }
+.event-row.ev-warn .ev-icon { color: var(--warn); }
+.event-row.ev-warn .ev-detail { color: #fde68a; }

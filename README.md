@@ -55,7 +55,7 @@ idf.py flash monitor
 
 ## Web UI
 
-- **bridge** (`http://<ip>/`): статус (Wi-Fi, RSSI, TCP/UART, heap), конфигурация Wi-Fi/IP, скан сетей, OTA (`build/zigbee-bridge.bin`), перезагрузка радио (NCP_RESET), factory reset. HTTP API описан в `bridge/README.md`.
+- **bridge** (`http://<ip>/`): статус (Wi-Fi, RSSI, TCP/UART, heap), график нагрузки (`/api/history`, кольцевой буфер 24 ч в `main/stats.c`, вкладка «Нагрузка»), конфигурация Wi-Fi/IP, скан сетей, OTA (`build/zigbee-bridge.bin`), перезагрузка радио (NCP_RESET), factory reset. HTTP API описан в `bridge/README.md`.
 - **recovery** (`http://<ip>/` в recovery-режиме): только статус и OTA.
 - **flasher** (`radio/html/index.html`, открывается с ПК): WebSerial-прошивка radio, идентификация (версия, IEEE, число спаренных устройств), backup/restore `coordinator_backup.json`.
 

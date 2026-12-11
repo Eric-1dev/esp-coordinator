@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS "app_main.c" "settings.c" "wifi_mgr.c" "tcp_bridge.c" "uart_link.c"
-         "web_ui.c" "dns_hijack.c" "radio_reset.c"
+         "web_ui.c" "dns_hijack.c" "radio_reset.c" "radio_led.c" "stats.c"
+         "events.c"
     INCLUDE_DIRS "."
     EMBED_FILES "web/index.html" "web/style.css" "web/app.js"
     REQUIRES nvs_flash esp_wifi esp_netif esp_event lwip esp_driver_uart

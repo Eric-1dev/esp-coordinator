@@ -1,4 +1,4 @@
-#include "web_ui.h"
+﻿#include "web_ui.h"
 
 #include <stdarg.h>
 #include <stdbool.h>
@@ -19,8 +19,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "events.h"
+#include "radio_led.h"
 #include "radio_reset.h"
 #include "settings.h"
+#include "stats.h"
 #include "tcp_bridge.h"
 #include "uart_link.h"
 #include "wifi_mgr.h"
@@ -315,6 +318,13 @@ static esp_err_t status_get(httpd_req_t *req)
     jw_raw(&w, ",\"ap_ssid\":");
     jw_string(&w, wifi_mgr_ap_ssid());
     jw_printf(&w, ",\"tcp\":%s", tcp_bridge_connected() ? "true" : "false");
+    tcp_client_info_t tcp;
+    tcp_bridge_client_info(&tcp);
+    jw_raw(&w, ",\"tcp_peer\":");
+    jw_string(&w, tcp.peer);
+    jw_printf(&w, ",\"tcp_since\":%u", tcp.since);
+    jw_printf(&w, ",\"tcp_rx\":%u", tcp.rx);
+    jw_printf(&w, ",\"tcp_tx\":%u", tcp.tx);
     jw_printf(&w, ",\"uart_rx\":%u", (unsigned)uart_link_rx_bytes());
     jw_printf(&w, ",\"uart_dropped\":%u", (unsigned)uart_link_dropped_bytes());
     jw_printf(&w, ",\"heap\":%u", (unsigned)esp_get_free_heap_size());
@@ -330,9 +340,109 @@ static esp_err_t status_get(httpd_req_t *req)
     jw_printf(&w, ",\"ota_available\":%s", next != NULL ? "true" : "false");
     jw_printf(&w, ",\"ota_slot_size\":%u", next != NULL ? (unsigned)next->size : 0);
     jw_printf(&w, ",\"radio_reset\":%s", radio_reset_available() ? "true" : "false");
+    bridge_settings_t scfg;
+    bool led = true;
+    if (settings_load(&scfg) == ESP_OK) {
+        led = scfg.radio_led_on;
+    }
+    jw_printf(&w, ",\"radio_led\":%s", led ? "true" : "false");
     jw_raw(&w, "}");
 
     return send_json(req, "200 OK", &w);
+}
+
+static esp_err_t history_get(httpd_req_t *req)
+{
+    /* Up to 6 h per request; the UI shows a day by polling ranges if needed. */
+    static traffic_sample_t samples[360];
+    size_t n = traffic_copy_history(samples, sizeof(samples) / sizeof(samples[0]));
+
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    char chunk[512];
+    size_t len = 0;
+    esp_err_t err;
+
+#define HISTORY_FLUSH()                                                    \
+    do {                                                                   \
+        if (len > 0) {                                                     \
+            err = httpd_resp_send_chunk(req, chunk, (ssize_t)len);         \
+            if (err != ESP_OK) {                                           \
+                return err;                                                \
+            }                                                              \
+            len = 0;                                                       \
+        }                                                                  \
+    } while (0)
+
+/* Append formatted text, flushing when the chunk runs low. */
+#define HISTORY_PUT(...)                                                   \
+    do {                                                                   \
+        if (sizeof(chunk) - len < 64) {                                    \
+            HISTORY_FLUSH();                                               \
+        }                                                                  \
+        len += (size_t)snprintf(chunk + len, sizeof(chunk) - len,          \
+                                __VA_ARGS__);                              \
+    } while (0)
+
+    HISTORY_PUT("{\"ok\":true,\"interval\":60,\"count\":%u,\"rx\":[", (unsigned)n);
+    for (size_t i = 0; i < n; i++) {
+        HISTORY_PUT("%s%u", i ? "," : "", (unsigned)samples[i].rx);
+    }
+    HISTORY_PUT("],\"tx\":[");
+    for (size_t i = 0; i < n; i++) {
+        HISTORY_PUT("%s%u", i ? "," : "", (unsigned)samples[i].tx);
+    }
+    HISTORY_PUT("],\"dropped\":[");
+    for (size_t i = 0; i < n; i++) {
+        HISTORY_PUT("%s%u", i ? "," : "", (unsigned)samples[i].dropped);
+    }
+    HISTORY_PUT("]}");
+    HISTORY_FLUSH();
+
+#undef HISTORY_PUT
+#undef HISTORY_FLUSH
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+static esp_err_t events_get(httpd_req_t *req)
+{
+    /* Ring holds 32 records; one JSON object per event. */
+    event_record_t events[32];
+    size_t n = events_copy(events, sizeof(events) / sizeof(events[0]));
+
+    char *buf = malloc(128 + n * 128);
+    if (buf == NULL) {
+        return send_error(req, "500 Internal Server Error", "Нет памяти");
+    }
+
+    jw_t w;
+    jw_init(&w, buf, 128 + n * 128);
+
+    jw_printf(&w, "{\"ok\":true,\"count\":%u,\"events\":[", (unsigned)n);
+    for (size_t i = 0; i < n; i++) {
+        if (i > 0) {
+            jw_raw(&w, ",");
+        }
+        const char *kind = "event";
+        switch (events[i].kind) {
+        case EV_BOOT: kind = "boot"; break;
+        case EV_TCP_CONNECT: kind = "connect"; break;
+        case EV_TCP_DISCONNECT: kind = "disconnect"; break;
+        case EV_OTA: kind = "ota"; break;
+        case EV_WARN: kind = "warn"; break;
+        }
+        jw_printf(&w, "{\"ts\":%u,\"kind\":", events[i].ts);
+        jw_string(&w, kind);
+        jw_raw(&w, ",\"detail\":");
+        jw_string(&w, events[i].detail);
+        jw_raw(&w, "}");
+    }
+    jw_raw(&w, "]}");
+
+    esp_err_t rc = send_json(req, "200 OK", &w);
+    free(buf);
+    return rc;
 }
 
 static esp_err_t config_get(httpd_req_t *req)
@@ -389,10 +499,10 @@ static esp_err_t config_post(httpd_req_t *req)
     char body[BODY_MAX];
     esp_err_t err = read_body(req, body, sizeof(body));
     if (err == ESP_ERR_INVALID_SIZE) {
-        return send_error(req, "413 Payload Too Large", "Слишком большой запрос");
+        return send_error(req, "413 Payload Too Large", "РЎР»РёС€РєРѕРј Р±РѕР»СЊС€РѕР№ Р·Р°РїСЂРѕСЃ");
     }
     if (err != ESP_OK) {
-        return send_error(req, "400 Bad Request", "Не удалось прочитать запрос");
+        return send_error(req, "400 Bad Request", "РќРµ СѓРґР°Р»РѕСЃСЊ РїСЂРѕС‡РёС‚Р°С‚СЊ Р·Р°РїСЂРѕСЃ");
     }
 
     bridge_settings_t cur;
@@ -401,10 +511,10 @@ static esp_err_t config_post(httpd_req_t *req)
 
     char ssid[SETTINGS_SSID_MAX + 1];
     if (!form_value(body, "ssid", ssid, sizeof(ssid)) || ssid[0] == '\0') {
-        return send_error(req, "400 Bad Request", "Укажите имя сети (SSID)");
+        return send_error(req, "400 Bad Request", "РЈРєР°Р¶РёС‚Рµ РёРјСЏ СЃРµС‚Рё (SSID)");
     }
     if (strlen(ssid) > SETTINGS_SSID_MAX) {
-        return send_error(req, "400 Bad Request", "SSID длиннее 32 байт");
+        return send_error(req, "400 Bad Request", "SSID РґР»РёРЅРЅРµРµ 32 Р±Р°Р№С‚");
     }
     strlcpy(next.ssid, ssid, sizeof(next.ssid));
 
@@ -414,11 +524,11 @@ static esp_err_t config_post(httpd_req_t *req)
         if (form_value(body, "password", pass, sizeof(pass))) {
             size_t len = strlen(pass);
             if (len > SETTINGS_PASSWORD_MAX) {
-                return send_error(req, "400 Bad Request", "Пароль длиннее 64 символов");
+                return send_error(req, "400 Bad Request", "РџР°СЂРѕР»СЊ РґР»РёРЅРЅРµРµ 64 СЃРёРјРІРѕР»РѕРІ");
             }
             if (len > 0 && len < 8) {
                 return send_error(req, "400 Bad Request",
-                                  "Пароль WPA2 должен быть не короче 8 символов");
+                                  "РџР°СЂРѕР»СЊ WPA2 РґРѕР»Р¶РµРЅ Р±С‹С‚СЊ РЅРµ РєРѕСЂРѕС‡Рµ 8 СЃРёРјРІРѕР»РѕРІ");
             }
             strlcpy(next.password, pass, sizeof(next.password));
         }
@@ -434,21 +544,21 @@ static esp_err_t config_post(httpd_req_t *req)
             !form_value(body, "netmask", mask, sizeof(mask)) ||
             !form_value(body, "gateway", gw, sizeof(gw))) {
             return send_error(req, "400 Bad Request",
-                              "Для статического IP нужны адрес, маска и шлюз");
+                              "Р”Р»СЏ СЃС‚Р°С‚РёС‡РµСЃРєРѕРіРѕ IP РЅСѓР¶РЅС‹ Р°РґСЂРµСЃ, РјР°СЃРєР° Рё С€Р»СЋР·");
         }
         form_value(body, "dns", dns, sizeof(dns));
 
         if (!valid_ipv4(ip) || !valid_ipv4(mask) || !valid_ipv4(gw)) {
-            return send_error(req, "400 Bad Request", "Некорректный IPv4-адрес");
+            return send_error(req, "400 Bad Request", "РќРµРєРѕСЂСЂРµРєС‚РЅС‹Р№ IPv4-Р°РґСЂРµСЃ");
         }
         if (dns[0] != '\0' && !valid_ipv4(dns)) {
-            return send_error(req, "400 Bad Request", "Некорректный DNS-адрес");
+            return send_error(req, "400 Bad Request", "РќРµРєРѕСЂСЂРµРєС‚РЅС‹Р№ DNS-Р°РґСЂРµСЃ");
         }
 
         esp_ip4_addr_t a;
         esp_netif_str_to_ip4(ip, &a);
         if (a.addr == 0) {
-            return send_error(req, "400 Bad Request", "IP-адрес не может быть 0.0.0.0");
+            return send_error(req, "400 Bad Request", "IP-Р°РґСЂРµСЃ РЅРµ РјРѕР¶РµС‚ Р±С‹С‚СЊ 0.0.0.0");
         }
 
         strlcpy(next.ip, ip, sizeof(next.ip));
@@ -459,7 +569,7 @@ static esp_err_t config_post(httpd_req_t *req)
 
     err = settings_save(&next);
     if (err != ESP_OK) {
-        return send_error(req, "500 Internal Server Error", "Не удалось сохранить настройки");
+        return send_error(req, "500 Internal Server Error", "РќРµ СѓРґР°Р»РѕСЃСЊ СЃРѕС…СЂР°РЅРёС‚СЊ РЅР°СЃС‚СЂРѕР№РєРё");
     }
 
     ESP_LOGI(TAG, "config saved: ssid=\"%s\", %s", next.ssid,
@@ -475,7 +585,7 @@ static esp_err_t lease_post(httpd_req_t *req)
     char body[BODY_MAX];
     esp_err_t err = read_body(req, body, sizeof(body));
     if (err != ESP_OK) {
-        return send_error(req, "400 Bad Request", "Не удалось прочитать запрос");
+        return send_error(req, "400 Bad Request", "РќРµ СѓРґР°Р»РѕСЃСЊ РїСЂРѕС‡РёС‚Р°С‚СЊ Р·Р°РїСЂРѕСЃ");
     }
 
     bridge_settings_t cfg;
@@ -486,7 +596,7 @@ static esp_err_t lease_post(httpd_req_t *req)
         strlcpy(ssid, cfg.ssid, sizeof(ssid));
     }
     if (ssid[0] == '\0') {
-        return send_error(req, "400 Bad Request", "Сначала укажите имя сети (SSID)");
+        return send_error(req, "400 Bad Request", "РЎРЅР°С‡Р°Р»Р° СѓРєР°Р¶РёС‚Рµ РёРјСЏ СЃРµС‚Рё (SSID)");
     }
 
     char pass[SETTINGS_PASSWORD_MAX + 1];
@@ -499,7 +609,7 @@ static esp_err_t lease_post(httpd_req_t *req)
     err = wifi_mgr_probe_lease(ssid, pass, &lease, 15000);
     if (err != ESP_OK) {
         return send_error(req, "502 Bad Gateway",
-                          "Не удалось получить адрес по DHCP. Проверьте SSID и пароль.");
+                          "РќРµ СѓРґР°Р»РѕСЃСЊ РїРѕР»СѓС‡РёС‚СЊ Р°РґСЂРµСЃ РїРѕ DHCP. РџСЂРѕРІРµСЂСЊС‚Рµ SSID Рё РїР°СЂРѕР»СЊ.");
     }
 
     char buf[320];
@@ -532,10 +642,10 @@ static esp_err_t scan_get(httpd_req_t *req)
 
     if (err == ESP_ERR_WIFI_STATE) {
         return send_error(req, "409 Conflict",
-                          "Wi-Fi занят подключением, повторите через секунду");
+                          "Wi-Fi Р·Р°РЅСЏС‚ РїРѕРґРєР»СЋС‡РµРЅРёРµРј, РїРѕРІС‚РѕСЂРёС‚Рµ С‡РµСЂРµР· СЃРµРєСѓРЅРґСѓ");
     }
     if (err != ESP_OK) {
-        return send_error(req, "500 Internal Server Error", "Сканирование не удалось");
+        return send_error(req, "500 Internal Server Error", "РЎРєР°РЅРёСЂРѕРІР°РЅРёРµ РЅРµ СѓРґР°Р»РѕСЃСЊ");
     }
 
     const wifi_ap_record_t *sorted[40];
@@ -558,7 +668,7 @@ static esp_err_t scan_get(httpd_req_t *req)
     char *buf = malloc(cap);
     if (buf == NULL) {
         free(recs);
-        return send_error(req, "500 Internal Server Error", "Нет памяти");
+        return send_error(req, "500 Internal Server Error", "РќРµС‚ РїР°РјСЏС‚Рё");
     }
 
     jw_t w;
@@ -603,7 +713,7 @@ static esp_err_t factory_post(httpd_req_t *req)
 static esp_err_t radio_restart_post(httpd_req_t *req)
 {
     if (!radio_reset_available()) {
-        return send_error(req, "409 Conflict", "Сброс радио недоступен");
+        return send_error(req, "409 Conflict", "РЎР±СЂРѕСЃ СЂР°РґРёРѕ РЅРµРґРѕСЃС‚СѓРїРµРЅ");
     }
 
     esp_err_t rc = send_ok(req);
@@ -615,6 +725,74 @@ static esp_err_t radio_restart_post(httpd_req_t *req)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "radio reset: %s", esp_err_to_name(err));
     }
+    return rc;
+}
+
+/* Runtime toggle of the radio's WS2812 status LED: SET_LED (0x009F) over the
+ * UART link. Fire-and-forget like the radio restart; the state the UI shows
+ * is the last commanded value persisted in bridge settings (the radio keeps
+ * its own NVS copy and survives its own reboots). */
+static esp_err_t radio_led_post(httpd_req_t *req)
+{
+    if (!radio_led_available()) {
+        return send_error(req, "409 Conflict", "Управление LED недоступно");
+    }
+
+    char body[BODY_MAX];
+    if (read_body(req, body, sizeof(body)) != ESP_OK) {
+        return send_error(req, "400 Bad Request", "Некорректный запрос");
+    }
+    bool on = form_flag(body, "on");
+
+    esp_err_t err = radio_led_request(on);
+    if (err != ESP_OK) {
+        return send_error(req, "502 Bad Gateway", "Не удалось отправить команду");
+    }
+
+    bridge_settings_t cfg;
+    if (settings_load(&cfg) == ESP_OK) {
+        cfg.radio_led_on = on;
+        settings_save(&cfg);
+    }
+    ESP_LOGI(TAG, "radio LED %s", on ? "on" : "off");
+
+    char resp[32];
+    snprintf(resp, sizeof(resp), "{\"led\":%s}", on ? "true" : "false");
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_sendstr(req, resp);
+    return ESP_OK;
+}
+
+/* Switch back to the other (previously flashed) OTA partition and reboot.
+ * Used after a bad firmware upload: the old image stays intact in its slot. */
+static esp_err_t ota_rollback_post(httpd_req_t *req)
+{
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    const esp_partition_t *other = esp_ota_get_next_update_partition(NULL);
+
+    if (running == NULL || other == NULL) {
+        return send_error(req, "409 Conflict", "Откат недоступен: нет второго раздела");
+    }
+
+    /* The target must be a finished, valid app image. */
+    esp_ota_img_states_t state;
+    if (esp_ota_get_state_partition(other, &state) != ESP_OK ||
+        (state != ESP_OTA_IMG_VALID && state != ESP_OTA_IMG_UNDEFINED)) {
+        return send_error(req, "409 Conflict",
+                          "В другом разделе нет проверенной прошивки для отката");
+    }
+
+    esp_err_t err = esp_ota_set_boot_partition(other);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "rollback set boot: %s", esp_err_to_name(err));
+        return send_error(req, "500 Internal Server Error", "Не удалось переключить раздел");
+    }
+
+    events_log(EV_OTA, "откат на раздел %s", other->label);
+    ESP_LOGW(TAG, "rollback: boot -> %s, rebooting", other->label);
+
+    esp_err_t rc = send_ok(req);
+    schedule_restart(800);
     return rc;
 }
 
@@ -655,23 +833,23 @@ static esp_err_t ota_post(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Connection", "close");
 
     if (!ota_acquire()) {
-        return send_error(req, "409 Conflict", "Обновление уже выполняется");
+        return send_error(req, "409 Conflict", "РћР±РЅРѕРІР»РµРЅРёРµ СѓР¶Рµ РІС‹РїРѕР»РЅСЏРµС‚СЃСЏ");
     }
 
     const esp_partition_t *update = esp_ota_get_next_update_partition(NULL);
     if (update == NULL) {
         ota_release();
         return send_error(req, "409 Conflict",
-                          "В этой прошивке нет второго OTA-раздела");
+                          "Р’ СЌС‚РѕР№ РїСЂРѕС€РёРІРєРµ РЅРµС‚ РІС‚РѕСЂРѕРіРѕ OTA-СЂР°Р·РґРµР»Р°");
     }
     if (req->content_len <= 0) {
         ota_release();
-        return send_error(req, "400 Bad Request", "Пустой файл прошивки");
+        return send_error(req, "400 Bad Request", "РџСѓСЃС‚РѕР№ С„Р°Р№Р» РїСЂРѕС€РёРІРєРё");
     }
     if ((size_t)req->content_len > update->size) {
         ota_release();
         char msg[128];
-        snprintf(msg, sizeof(msg), "Образ %u Б больше OTA-раздела %u Б",
+        snprintf(msg, sizeof(msg), "РћР±СЂР°Р· %u Р‘ Р±РѕР»СЊС€Рµ OTA-СЂР°Р·РґРµР»Р° %u Р‘",
                  (unsigned)req->content_len, (unsigned)update->size);
         return send_error(req, "413 Payload Too Large", msg);
     }
@@ -682,14 +860,14 @@ static esp_err_t ota_post(httpd_req_t *req)
         ESP_LOGE(TAG, "esp_ota_begin(%s): %s", update->label, esp_err_to_name(err));
         ota_release();
         return send_error(req, "500 Internal Server Error",
-                          "Не удалось начать обновление");
+                          "РќРµ СѓРґР°Р»РѕСЃСЊ РЅР°С‡Р°С‚СЊ РѕР±РЅРѕРІР»РµРЅРёРµ");
     }
 
     char *buf = malloc(OTA_BUF_SIZE);
     if (buf == NULL) {
         esp_ota_abort(handle);
         ota_release();
-        return send_error(req, "500 Internal Server Error", "Нет памяти для буфера");
+        return send_error(req, "500 Internal Server Error", "РќРµС‚ РїР°РјСЏС‚Рё РґР»СЏ Р±СѓС„РµСЂР°");
     }
 
     size_t remaining = (size_t)req->content_len;
@@ -729,7 +907,7 @@ static esp_err_t ota_post(httpd_req_t *req)
         esp_ota_abort(handle);
         ota_release();
         ESP_LOGW(TAG, "OTA aborted after %u bytes", (unsigned)written);
-        return send_error(req, "500 Internal Server Error", "Загрузка прервана");
+        return send_error(req, "500 Internal Server Error", "Р—Р°РіСЂСѓР·РєР° РїСЂРµСЂРІР°РЅР°");
     }
 
     err = esp_ota_end(handle);
@@ -738,10 +916,10 @@ static esp_err_t ota_post(httpd_req_t *req)
         ESP_LOGE(TAG, "esp_ota_end: %s", esp_err_to_name(err));
         if (err == ESP_ERR_OTA_VALIDATE_FAILED) {
             return send_error(req, "422 Unprocessable Entity",
-                              "Файл не похож на образ прошивки (нужен build/zigbee-bridge.bin)");
+                              "Р¤Р°Р№Р» РЅРµ РїРѕС…РѕР¶ РЅР° РѕР±СЂР°Р· РїСЂРѕС€РёРІРєРё (РЅСѓР¶РµРЅ build/zigbee-bridge.bin)");
         }
         return send_error(req, "500 Internal Server Error",
-                          "Не удалось проверить образ");
+                          "РќРµ СѓРґР°Р»РѕСЃСЊ РїСЂРѕРІРµСЂРёС‚СЊ РѕР±СЂР°Р·");
     }
 
     err = esp_ota_set_boot_partition(update);
@@ -749,12 +927,15 @@ static esp_err_t ota_post(httpd_req_t *req)
         ota_release();
         ESP_LOGE(TAG, "esp_ota_set_boot_partition: %s", esp_err_to_name(err));
         return send_error(req, "500 Internal Server Error",
-                          "Не удалось переключить загрузочный раздел");
+                          "РќРµ СѓРґР°Р»РѕСЃСЊ РїРµСЂРµРєР»СЋС‡РёС‚СЊ Р·Р°РіСЂСѓР·РѕС‡РЅС‹Р№ СЂР°Р·РґРµР»");
     }
 
     ota_release();
     ESP_LOGI(TAG, "OTA: %u bytes written to %s, rebooting",
              (unsigned)written, update->label);
+
+    events_log(EV_OTA, "прошивка записана в %s (%u Б), перезагрузка",
+               update->label, (unsigned)written);
 
     esp_err_t rc = send_ok(req);
     schedule_restart(800);
@@ -768,7 +949,7 @@ static esp_err_t ota_post(httpd_req_t *req)
 static esp_err_t fallback_get(httpd_req_t *req)
 {
     if (strncmp(req->uri, "/api/", 5) == 0) {
-        return send_error(req, "404 Not Found", "Неизвестный метод API");
+        return send_error(req, "404 Not Found", "РќРµРёР·РІРµСЃС‚РЅС‹Р№ РјРµС‚РѕРґ API");
     }
     httpd_resp_set_status(req, "302 Found");
     httpd_resp_set_hdr(req, "Location", "/");
@@ -778,7 +959,7 @@ static esp_err_t fallback_get(httpd_req_t *req)
 esp_err_t web_ui_start(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 16;
+    config.max_uri_handlers = 18;
     config.max_open_sockets = 5;
     config.stack_size = 8192;
     config.lru_purge_enable = true;
@@ -794,6 +975,8 @@ esp_err_t web_ui_start(void)
         { .uri = "/style.css", .method = HTTP_GET, .handler = style_get },
         { .uri = "/app.js", .method = HTTP_GET, .handler = app_get },
         { .uri = "/api/status", .method = HTTP_GET, .handler = status_get },
+        { .uri = "/api/events", .method = HTTP_GET, .handler = events_get },
+        { .uri = "/api/history", .method = HTTP_GET, .handler = history_get },
         { .uri = "/api/config", .method = HTTP_GET, .handler = config_get },
         { .uri = "/api/config", .method = HTTP_POST, .handler = config_post },
         { .uri = "/api/lease", .method = HTTP_POST, .handler = lease_post },
@@ -801,7 +984,9 @@ esp_err_t web_ui_start(void)
         { .uri = "/api/restart", .method = HTTP_POST, .handler = restart_post },
         { .uri = "/api/factory-reset", .method = HTTP_POST, .handler = factory_post },
         { .uri = "/api/radio/restart", .method = HTTP_POST, .handler = radio_restart_post },
+        { .uri = "/api/radio/led", .method = HTTP_POST, .handler = radio_led_post },
         { .uri = "/api/ota", .method = HTTP_POST, .handler = ota_post },
+        { .uri = "/api/ota/rollback", .method = HTTP_POST, .handler = ota_rollback_post },
         /* Must stay last: catches captive-portal probes and unknown paths. */
         { .uri = "/*", .method = HTTP_GET, .handler = fallback_get },
     };

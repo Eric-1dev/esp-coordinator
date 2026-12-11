@@ -20,6 +20,9 @@ typedef struct {
     char netmask[SETTINGS_IP_STR_MAX];
     char gateway[SETTINGS_IP_STR_MAX];
     char dns[SETTINGS_IP_STR_MAX];
+    /** Last commanded radio status-LED state (SET_LED 0x009F); the radio
+     *  keeps its own persisted copy, this only feeds the web UI. */
+    bool radio_led_on;
 } bridge_settings_t;
 
 /** Fill the struct with factory defaults (DHCP, no network selected). */

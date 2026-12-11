@@ -72,4 +72,17 @@ public:
 
 	static esp_err_t process_input(void* buffer,size_t size) { return instance().process_input_int(buffer,size); }
 	static size_t output_receive(void* buffer,size_t size);
+
+	// Link counters for GET_DIAGNOSTICS (0x009E). Atomics — written from the
+	// RX/TX tasks and the app task, read lock-free from a command handler
+	// (which must stay stack-free to also serve boot-guard safe mode).
+	struct stats_t {
+		std::atomic<uint32_t> host_rx_bytes{0};   // qualified host->NCP bytes (post signature gate)
+		std::atomic<uint32_t> ncp_tx_bytes{0};    // NCP->host bytes that left via USB/UART
+		std::atomic<uint32_t> ncp_tx_drops{0};    // NCP->host frames dropped (ring full / no listener)
+	};
+	static const stats_t& stats() { return instance().m_stats; }
+private:
+	stats_t m_stats;
+public:
 };

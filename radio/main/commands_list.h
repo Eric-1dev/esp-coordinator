@@ -40,7 +40,7 @@ COMMAND(RESTORE_STRUCTURED_BACKUP,              0x009C)
 COMMAND(SET_TC_POLICY,                          0x0032)
 COMMAND(SET_EXTENDED_PAN_ID,                    0x0033)
 COMMAND(SET_MAX_CHILDREN,                       0x0034)
-    // GET_MAX_CHILDREN = 0x0035,
+COMMAND(GET_MAX_CHILDREN,                       0x0035)
 
     // // Application Framework
 COMMAND(AF_SET_SIMPLE_DESC,                     0x0101)
@@ -65,7 +65,14 @@ COMMAND(ZDO_DEV_ANNCE_IND,                      0x020c)
     // ZDO_SYSTEM_SRV_DISCOVERY_REQ = 0x020e,
 COMMAND(ZDO_MGMT_BIND_REQ,                      0x020f)
 COMMAND(ZDO_MGMT_LQI_REQ,                       0x0210)
-    // // ZDO_MGMT_RTG_REQ = 0x0???,
+    // ZDO_MGMT_RTG_REQ: the ZBOSS NCP spec v1.5 assigns no documented id for
+    // Mgmt_rtg (zigbee-herdsman's zboss adapter carries the same unresolved
+    // "0x0???" placeholder). 0x0212 is the gap in the spec's ZDO range
+    // (0x0210 MGMT_LQI, 0x0211 NWK_UPDATE, 0x0213 GET_STATS) and matches
+    // zigpy-zboss' ZDO command numbering pattern. No current host issues it,
+    // so a collision would be harmless today; if a future host adopts a
+    // different id, both sides must move together.
+    COMMAND(ZDO_MGMT_RTG_REQ,                       0x0212)
 COMMAND(ZDO_MGMT_NWK_UPDATE_REQ,                0x0211)
     // ZDO_GET_STATS = 0x0213,
 COMMAND(ZDO_DEV_AUTHORIZED_IND,                 0x0214)
@@ -108,6 +115,18 @@ COMMAND(NWK_LEAVE_IND,							0x040b)
     // NWK_PAN_ID_CONFLICT_IND = 0x041b,
     // NWK_ADDRESS_UPDATE_IND = 0x041c,
 COMMAND(NWK_START_WITHOUT_FORMATION,            0x041d)
+
+    // ---- Firmware extensions (not in the stock ZBOSS NCP Serial Protocol) ----
+    // 0x009D GET_BUILD_INFO / 0x009E GET_DIAGNOSTICS: stack-free (work in
+    // boot-guard safe mode too) and deliberately placed next to the other
+    // 0x009x custom backup commands, far away from the spec-assigned ranges.
+    COMMAND(GET_BUILD_INFO,                         0x009D)
+    COMMAND(GET_DIAGNOSTICS,                        0x009E)
+    // SET_LED 0x009F: runtime enable/disable of the optional WS2812 status
+    // LED, persisted in NVS. Stack-free (RMT + NVS only), served in safe
+    // mode too — "blink so I can find the stick" works even there.
+    // Payload: u8 mode (0=off, 1=on, 2=build default). Response: u8 state.
+    COMMAND(SET_LED,                                0x009F)
     // NWK_NLME_ROUTER_START = 0x041e,
     // PARENT_LOST_IND = 0x0420,
     // PIM_START_TURBO_POLL_PACKETS = 0x0424,

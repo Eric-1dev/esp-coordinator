@@ -61,7 +61,6 @@ esp_err_t transport::write_int(const void *buffer, size_t size)
             ESP_LOGE(TAG, "usb write failed (%u bytes)", (unsigned)size);
         }
     }
-
 #if CONFIG_NCP_UART_TRANSPORT
     if (m_uart_ok && active != IFACE_USB) {
         // uart_write_bytes has NO timeout parameter — it enqueues with
@@ -89,6 +88,11 @@ esp_err_t transport::write_int(const void *buffer, size_t size)
     }
 #endif
 
+    if (delivered) {
+        m_stats.ncp_tx_bytes += size;
+    } else {
+        m_stats.ncp_tx_drops++;
+    }
     return delivered ? ESP_OK : ESP_ERR_INVALID_SIZE;
 }
 
@@ -149,6 +153,7 @@ void transport::rx_qualified_pump(iface_t iface, bool& pending_de, const uint8_t
     // chunk boundaries via `pending_de` (chunk ended in 0xDE).
     if (m_active.load(std::memory_order_relaxed) == iface) {
         pending_de = (data[readed - 1] == 0xDE);   // keep matcher state fresh
+        m_stats.host_rx_bytes += readed;
         rx_pump(data, readed);
         return;
     }
@@ -170,6 +175,7 @@ void transport::rx_qualified_pump(iface_t iface, bool& pending_de, const uint8_t
 
     m_active.store(iface, std::memory_order_relaxed);
     pending_de = false;
+    m_stats.host_rx_bytes += readed;   // signature matched: the whole chunk belongs to the NCP stream
     if (spans) {
         const uint8_t de = 0xDE;                   // re-inject the 0xDE swallowed with the previous chunk
         rx_pump(&de, 1);

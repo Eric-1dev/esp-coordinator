@@ -1,14 +1,20 @@
-#include "tcp_bridge.h"
+﻿#include "tcp_bridge.h"
 
 #include <errno.h>
+#include <stdatomic.h>
+#include <stdio.h>
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
 
+#include "events.h"
 #include "uart_link.h"
+
+#include "stats.h"
 
 static const char *TAG = "tcp";
 
@@ -16,6 +22,12 @@ static const char *TAG = "tcp";
  * listen backlog until the first one disconnects. */
 static int s_client = -1;
 static SemaphoreHandle_t s_lock;
+
+/* Info about the current client for the status API. */
+static char s_peer[16];
+static uint32_t s_since;
+static atomic_uint s_rx_total;
+static atomic_uint s_tx_total;
 
 bool tcp_bridge_connected(void)
 {
@@ -26,6 +38,26 @@ bool tcp_bridge_connected(void)
     bool conn = s_client >= 0;
     xSemaphoreGive(s_lock);
     return conn;
+}
+
+void tcp_bridge_client_info(tcp_client_info_t *out)
+{
+    if (s_lock == NULL) {
+        out->connected = false;
+        out->peer[0] = '\0';
+        out->since = 0;
+        out->rx = 0;
+        out->tx = 0;
+        return;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    out->connected = s_client >= 0;
+    strlcpy(out->peer, out->connected ? s_peer : "", sizeof(out->peer));
+    out->since = s_since;
+    xSemaphoreGive(s_lock);
+    out->rx = atomic_load(&s_rx_total);
+    out->tx = atomic_load(&s_tx_total);
 }
 
 void tcp_bridge_disconnect(void)
@@ -62,6 +94,7 @@ int tcp_bridge_send(const void *data, size_t len)
                 break;
             }
             off += (size_t)n;
+            atomic_fetch_add(&s_tx_total, (unsigned)n);
         }
         rc = (off == len) ? 0 : -1;
     }
@@ -131,15 +164,20 @@ static void server_task(void *arg)
 
             xSemaphoreTake(s_lock, portMAX_DELAY);
             s_client = c;
+            snprintf(s_peer, sizeof(s_peer), "%s:%u", inet_ntoa(peer.sin_addr),
+                     ntohs(peer.sin_port));
+            s_since = (uint32_t)(esp_timer_get_time() / 1000000LL);
             xSemaphoreGive(s_lock);
 
-            ESP_LOGI(TAG, "client %s:%u connected", inet_ntoa(peer.sin_addr),
-                     ntohs(peer.sin_port));
+            ESP_LOGI(TAG, "client %s connected", s_peer);
+            events_log(EV_TCP_CONNECT, "Zigbee2MQTT подключился (%s)", s_peer);
 
             for (;;) {
                 int n = recv(c, buf, sizeof(buf), 0);
                 if (n > 0) {
                     uart_link_write(buf, n);
+                    traffic_note_tx((unsigned)n);
+                    atomic_fetch_add(&s_rx_total, (unsigned)n);
                     continue;
                 }
                 if (n < 0) {
@@ -152,11 +190,13 @@ static void server_task(void *arg)
             if (s_client == c) {
                 s_client = -1;
             }
+            s_peer[0] = '\0';
             xSemaphoreGive(s_lock);
 
             shutdown(c, SHUT_RDWR);
             close(c);
             ESP_LOGI(TAG, "client disconnected");
+            events_log(EV_TCP_DISCONNECT, "Zigbee2MQTT отключился");
         }
     }
 }

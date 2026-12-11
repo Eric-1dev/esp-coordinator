@@ -35,9 +35,15 @@ const state = {
   mode: 'dhcp',
   saving: false,
   pollTimer: null,
+  trafficTimer: null,
+  eventsTimer: null,
+  activeTab: 'status',
   toastTimer: null,
   apSsid: '',
   otaSlotSize: 0,
+  prevCounters: null, /* { uart_rx, tcp_rx, tcp_tx, at } for rate calc */
+  chart: null,        /* last rendered history for tooltip / CSV */
+  chartLog: false,
 };
 
 const ota = {
@@ -74,6 +80,14 @@ function fmtUptime(sec) {
   if (h > 0) return `${h} ч ${m} мин`;
   if (m > 0) return `${m} мин ${s} с`;
   return `${s} с`;
+}
+
+function fmtRate(bytesPerSec) {
+  const b = Number(bytesPerSec) || 0;
+  if (b < 1) return '0 Б/с';
+  if (b < 1024) return `${Math.round(b)} Б/с`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} КиБ/с`;
+  return `${(b / (1024 * 1024)).toFixed(2)} МиБ/с`;
 }
 
 function signalQuality(rssi) {
@@ -168,6 +182,32 @@ function renderStatus(st) {
   tcp.textContent = st.tcp ? 'подключён' : 'нет';
   tcp.className = st.tcp ? 'state-ok' : 'state-muted';
 
+  setText('tcp-peer', st.tcp ? (st.tcp_peer || '?') : '—');
+  const since = $('tcp-since');
+  if (st.tcp && st.tcp_since) {
+    since.textContent = `${fmtUptime(st.uptime - st.tcp_since)} назад`;
+    since.className = 'mono state-ok';
+  } else {
+    since.textContent = '—';
+    since.className = 'mono state-muted';
+  }
+  setText('tcp-rx', fmtBytes(st.tcp_rx));
+  setText('tcp-tx', fmtBytes(st.tcp_tx));
+
+  /* Bridge throughput: deltas of the cumulative counters between polls. */
+  const rateEl = $('uart-rate');
+  const now = { uart_rx: Number(st.uart_rx) || 0, tcp_tx: Number(st.tcp_tx) || 0, at: Date.now() };
+  if (state.prevCounters) {
+    const dt = (now.at - state.prevCounters.at) / 1000;
+    if (dt >= 1) {
+      const d = Math.max(0, now.uart_rx - state.prevCounters.uart_rx) +
+                Math.max(0, now.tcp_tx - state.prevCounters.tcp_tx);
+      rateEl.textContent = fmtRate(d / dt);
+      rateEl.className = 'mono';
+    }
+  }
+  state.prevCounters = now;
+
   setText('uart-rx', `${fmtNum(st.uart_rx)} Б`);
   setText('uart-dropped', fmtBytes(st.uart_dropped));
   setText('heap', fmtBytes(st.heap));
@@ -209,6 +249,153 @@ function renderStatus(st) {
       ? 'Сброс ESP32-H2 командой NCP_RESET по UART'
       : 'Сброс радио недоступен';
   }
+
+  const ledBtn = $('radio-led-btn');
+  if (ledBtn) {
+    state.radioLedOn = st.radio_led !== false;
+    ledBtn.textContent = state.radioLedOn
+      ? 'Статусный LED: включён'
+      : 'Статусный LED: выключен';
+  }
+}
+
+/* ── Traffic history ─────────────────────────────────────── */
+
+async function loadTraffic() {
+  try {
+    renderTraffic(await api('/api/history'));
+  } catch (_) {
+    setText('chart-peak', '—');
+    setText('chart-avg', '—');
+    setText('chart-points', '—');
+  }
+}
+
+function chartScale(log) {
+  return log
+    ? (v, max) => (v > 0 ? Math.log10(v + 1) / Math.log10(max + 1) : 0)
+    : (v, max) => v / max;
+}
+
+function renderTraffic(h) {
+  const el = $('chart');
+  const n = Number(h.count) || 0;
+
+  state.chart = n ? h : null;
+
+  if (!n) {
+    el.innerHTML = '<p class="hint">Данных пока нет — первая точка появится ' +
+      'через минуту после загрузки устройства.</p>';
+    setText('chart-peak', '—');
+    setText('chart-avg', '—');
+    setText('chart-points', '0');
+    return;
+  }
+
+  const w = 720, height = 150, pad = 8;
+  const rx = h.rx || [], tx = h.tx || [], dropped = h.dropped || [];
+  const max = Math.max(1, ...rx, ...tx);
+  const norm = chartScale(state.chartLog);
+  const step = (w - 2 * pad) / Math.max(1, n - 1);
+
+  const yOf = (v) =>
+    (height - pad - norm(Math.min(v, max), max) * (height - 2 * pad)).toFixed(1);
+
+  const pts = (arr) => arr.map((v, i) =>
+    `${(pad + i * step).toFixed(1)},${yOf(v)}`).join(' ');
+
+  const dropMarks = dropped.map((v, i) => v > 0
+    ? `<rect x="${Math.max(0, pad + i * step - 1).toFixed(1)}" y="${pad}" ` +
+      `width="2" height="${height - 2 * pad}" fill="var(--danger)" opacity="0.3"/>`
+    : '').join('');
+
+  el.innerHTML =
+    `<svg viewBox="0 0 ${w} ${height}" preserveAspectRatio="none" role="img" ` +
+    `aria-label="Нагрузка моста, байт в минуту">` +
+    `<line x1="${pad}" y1="${height - pad}" x2="${w - pad}" y2="${height - pad}" ` +
+    `stroke="var(--line)" stroke-width="1"/>` +
+    dropMarks +
+    `<polygon points="${pad},${height - pad} ${pts(rx)} ${w - pad},${height - pad}" ` +
+    `fill="var(--accent-dim)"/>` +
+    `<polyline points="${pts(rx)}" fill="none" stroke="var(--accent)" stroke-width="1.5"/>` +
+    `<polyline points="${pts(tx)}" fill="none" stroke="var(--warn)" stroke-width="1.5"/>` +
+    `<line class="chart-cursor" x1="0" y1="${pad}" x2="0" y2="${height - pad}" ` +
+    `stroke="var(--muted)" stroke-width="1" opacity="0" stroke-dasharray="3 3"/>` +
+    `</svg>`;
+
+  const total = rx.map((v, i) => v + (tx[i] || 0));
+  const peak = Math.max(...total);
+  const avg = total.reduce((a, b) => a + b, 0) / total.length;
+  setText('chart-peak', `${fmtBytes(peak)}/мин`);
+  setText('chart-avg', `${fmtBytes(Math.round(avg))}/мин`);
+  setText('chart-points', String(n));
+
+  wireChartTooltip(el, h, { w, height, pad, step, n });
+}
+
+/* Hover tooltip: a crosshair line + a small info box with values. */
+function wireChartTooltip(el, h, geo) {
+  const svg = el.querySelector('svg');
+  const cursor = svg.querySelector('.chart-cursor');
+
+  let tip = document.createElement('div');
+  tip.className = 'chart-tip';
+  tip.hidden = true;
+  el.style.position = 'relative';
+  el.appendChild(tip);
+
+  const move = (event) => {
+    const rect = svg.getBoundingClientRect();
+    const relX = ((event.clientX - rect.left) / rect.width) * geo.w;
+    const idx = Math.round((relX - geo.pad) / geo.step);
+    if (idx < 0 || idx >= geo.n) {
+      tip.hidden = true;
+      cursor.setAttribute('opacity', '0');
+      return;
+    }
+    const x = (geo.pad + idx * geo.step).toFixed(1);
+    cursor.setAttribute('x1', x);
+    cursor.setAttribute('x2', x);
+    cursor.setAttribute('opacity', '0.6');
+
+    const minsAgo = (geo.n - 1 - idx);
+    const when = minsAgo === 0 ? 'сейчас'
+      : minsAgo < 60 ? `${minsAgo} мин назад`
+      : `${Math.floor(minsAgo / 60)} ч ${minsAgo % 60} мин назад`;
+    tip.innerHTML =
+      `<div>${when}</div>` +
+      `<div><i class="legend-swatch sw-rx"></i>→ ${fmtBytes(h.rx[idx] || 0)}</div>` +
+      `<div><i class="legend-swatch sw-tx"></i>← ${fmtBytes(h.tx[idx] || 0)}</div>` +
+      ((h.dropped[idx] || 0) > 0
+        ? `<div><i class="legend-swatch sw-drop"></i>потеряно ${fmtBytes(h.dropped[idx])}</div>`
+        : '');
+    tip.hidden = false;
+    const box = el.getBoundingClientRect();
+    const px = ((Number(x) / geo.w) * box.width);
+    tip.style.left = `${Math.min(Math.max(4, px - 50), box.width - 130)}px`;
+  };
+  const leave = () => { tip.hidden = true; cursor.setAttribute('opacity', '0'); };
+
+  svg.addEventListener('mousemove', move);
+  svg.addEventListener('mouseleave', leave);
+}
+
+function exportChartCsv() {
+  const h = state.chart;
+  if (!h) return;
+
+  const rows = ['minutes_ago,rx_bytes_per_min,tx_bytes_per_min,dropped_bytes_per_min'];
+  const n = Number(h.count) || 0;
+  for (let i = 0; i < n; i++) {
+    rows.push(`${n - 1 - i},${h.rx[i] || 0},${h.tx[i] || 0},${h.dropped[i] || 0}`);
+  }
+
+  const url = URL.createObjectURL(new Blob([rows.join('\n')], { type: 'text/csv' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `bridge-traffic-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 /* ── Config ──────────────────────────────────────────────── */
@@ -462,6 +649,22 @@ async function restartRadio() {
   }
 }
 
+async function toggleRadioLed() {
+  const btn = $('radio-led-btn');
+  btn.disabled = true;
+  const next = !state.radioLedOn;
+  try {
+    await formPost('/api/radio/led', new URLSearchParams({ on: next ? '1' : '0' }));
+    state.radioLedOn = next;
+    btn.textContent = next ? 'Статусный LED: включён' : 'Статусный LED: выключен';
+    toast(next ? 'Статусный LED включён' : 'Статусный LED выключен', 'ok');
+  } catch (e) {
+    toast(e.message, 'error', 6000);
+  } finally {
+    setTimeout(() => { btn.disabled = false; }, 500);
+  }
+}
+
 function watchReboot() {
   const started = Date.now();
 
@@ -593,6 +796,67 @@ function uploadFirmware() {
   xhr.send(file);
 }
 
+/* ── Events log ──────────────────────────────────────────── */
+
+const EVENT_KINDS = {
+  boot: { icon: '⏻', label: 'Запуск', cls: '' },
+  connect: { icon: '⇢', label: 'Подключение', cls: 'ev-ok' },
+  disconnect: { icon: '⇠', label: 'Отключение', cls: 'ev-warn' },
+  ota: { icon: '⤓', label: 'Прошивка', cls: 'ev-ok' },
+  warn: { icon: '⚠', label: 'Предупреждение', cls: 'ev-warn' },
+};
+
+async function loadEvents() {
+  try {
+    renderEvents(await api('/api/events'));
+  } catch (_) {
+    $('event-list').innerHTML = '<p class="hint">Не удалось загрузить журнал.</p>';
+  }
+}
+
+function renderEvents(data) {
+  const box = $('event-list');
+  const events = data.events || [];
+
+  if (!events.length) {
+    box.innerHTML = '<p class="hint">Событий пока нет.</p>';
+    return;
+  }
+
+  const now = Date.now();
+  box.innerHTML = events.slice().reverse().map((e) => {
+    const k = EVENT_KINDS[e.kind] || { icon: '·', label: e.kind, cls: '' };
+    const ago = e.ts ? fmtUptime(Math.max(0, Math.floor((now / 1000) - e.ts)) || 1) : '—';
+    return `<div class="event-row ${k.cls}">` +
+      `<span class="ev-icon" aria-hidden="true">${k.icon}</span>` +
+      `<span class="ev-detail">${k.label}: ${escapeHtml(e.detail || '')}</span>` +
+      `<span class="ev-time mono" title="через ${fmtUptime(e.ts || 0)} после старта">${ago} назад</span>` +
+      `</div>`;
+  }).join('');
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+/* ── OTA rollback ────────────────────────────────────────── */
+
+async function otaRollback() {
+  if (!window.confirm(
+    'Откатиться на предыдущий раздел прошивки?\n\n' +
+    'Текущая прошивка останется на месте, устройство перезагрузится.'
+  )) return;
+
+  state.saving = true;
+  showOverlay('Откат прошивки…', 'Устройство перезагрузится из предыдущего раздела.');
+  try {
+    await formPost('/api/ota/rollback', new URLSearchParams());
+  } catch (_) { /* expected during reboot */ }
+  watchReboot();
+}
+
 /* ── UI wiring ───────────────────────────────────────────── */
 
 function switchTab(name) {
@@ -605,7 +869,10 @@ function switchTab(name) {
     panel.classList.toggle('is-active', panel.id === `panel-${name}`);
   });
 
+  state.activeTab = name;
   if (name === 'network') loadConfig();
+  if (name === 'traffic') loadTraffic();
+  if (name === 'events') loadEvents();
 }
 
 function init() {
@@ -621,6 +888,7 @@ function init() {
   $('save-btn').addEventListener('click', saveConfig);
   $('restart-btn').addEventListener('click', restartDevice);
   $('radio-restart-btn').addEventListener('click', restartRadio);
+  $('radio-led-btn').addEventListener('click', toggleRadioLed);
   $('factory-btn').addEventListener('click', factoryReset);
 
   $('ota-file').addEventListener('change', (event) => {
@@ -628,6 +896,13 @@ function init() {
   });
   $('ota-upload-btn').addEventListener('click', uploadFirmware);
   $('ota-clear-btn').addEventListener('click', clearOtaFile);
+  $('ota-rollback-btn').addEventListener('click', otaRollback);
+
+  $('chart-log').addEventListener('change', (event) => {
+    state.chartLog = event.target.checked;
+    loadTraffic();
+  });
+  $('chart-csv-btn').addEventListener('click', exportChartCsv);
 
   const drop = $('ota-drop');
   drop.addEventListener('dragenter', (event) => {
@@ -664,6 +939,11 @@ function init() {
 
   refreshStatus();
   state.pollTimer = setInterval(refreshStatus, 3000);
+  /* Traffic chart: refresh only while its tab is open, once a minute. */
+  state.trafficTimer = setInterval(() => {
+    if (state.activeTab === 'traffic') loadTraffic();
+    if (state.activeTab === 'events') loadEvents();
+  }, 60000);
 }
 
 init();

@@ -1,4 +1,4 @@
-#include <string.h>
+﻿#include <string.h>
 
 #include "esp_event.h"
 #include "esp_log.h"
@@ -10,7 +10,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "events.h"
+#include "radio_led.h"
 #include "radio_reset.h"
+#include "stats.h"
 #include "tcp_bridge.h"
 #include "uart_link.h"
 #include "web_ui.h"
@@ -44,6 +47,9 @@ void app_main(void)
     ESP_LOGI(TAG, "zigbee bridge starting, reset reason: %d, free heap: %u",
              (int)esp_reset_reason(), (unsigned)esp_get_free_heap_size());
 
+    /* Event log first so the boot record lands in the ring buffer. */
+    events_init();
+
     /* lwIP must be up before the first socket() call: the TCP task starts
      * immediately in tcp_bridge_start(). */
     ESP_ERROR_CHECK(esp_netif_init());
@@ -62,6 +68,12 @@ void app_main(void)
         ESP_LOGW(TAG, "radio reset init failed: %s", esp_err_to_name(rst_err));
     }
 
+    /* Status-LED toggle (SET_LED injection), same software-only approach. */
+    esp_err_t led_err = radio_led_init();
+    if (led_err != ESP_OK) {
+        ESP_LOGW(TAG, "radio LED control init failed: %s", esp_err_to_name(led_err));
+    }
+
     ESP_ERROR_CHECK(tcp_bridge_start((uint16_t)CONFIG_BRIDGE_TCP_PORT));
 
     /* Wi-Fi credentials and the IP mode live in NVS and are edited via the
@@ -69,6 +81,12 @@ void app_main(void)
     ESP_ERROR_CHECK(wifi_mgr_start());
 
     ESP_ERROR_CHECK(web_ui_start());
+
+    /* 24 h traffic history for the web UI: per-minute deltas, esp_timer. */
+    esp_err_t stats_err = traffic_stats_init();
+    if (stats_err != ESP_OK) {
+        ESP_LOGW(TAG, "stats init failed: %s", esp_err_to_name(stats_err));
+    }
 
     xTaskCreate(status_task, "status", 3072, NULL, 3, NULL);
 }

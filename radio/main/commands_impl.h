@@ -2959,3 +2959,244 @@ struct zb_ncp::cmd_handle<RESTORE_STRUCTURED_BACKUP> : immediate_cmd_process<RES
         return reply(outdata, GENERIC_OK);
     }
 };
+
+
+// =====================================================================
+// GET_MAX_CHILDREN (0x0035) — spec-defined counterpart of SET_MAX_CHILDREN.
+// zigbee-herdsman's zboss adapter carries the FRAMES entry already, so a
+// future host version can start querying it without a firmware update
+// (which is exactly the scenario this no-OTA firmware must anticipate).
+// =====================================================================
+template <>
+struct zb_ncp::cmd_handle<GET_MAX_CHILDREN> : immediate_cmd_process<GET_MAX_CHILDREN>,
+		general_status_res<GET_MAX_CHILDREN,uint8_t> {
+	static void process_status_res(ncp_generic_status_t& status, uint8_t* res) {
+		*res = zb_get_max_children();
+	}
+};
+
+// =====================================================================
+// ZDO_MGMT_RTG_REQ (0x0212) — Mgmt_Rtg_req / Mgmt_Rtg_rsp passthrough,
+// wire-mirrored on the existing ZDO_MGMT_LQI_REQ implementation: same
+// [nwk(2)|startIndex(1)] request shape and the same response layout
+// (category+ZDP status header, then entries/startIndex/len and the raw
+// RoutingTableList records). Consumers: host-side network diagnostics /
+// routing-table views (ZdoClusterId.ROUTING_TABLE_REQUEST). See the
+// command-id caveat in commands_list.h.
+// =====================================================================
+struct S_ZDO_MGMT_RTG_REQ_arg_t {
+    uint16_t nwk;
+    uint8_t startIndex;
+}__attribute__((packed));
+
+template<>
+struct zb_ncp::cmd_handle<ZDO_MGMT_RTG_REQ> : request_cmd_process< ZDO_MGMT_RTG_REQ, S_ZDO_MGMT_RTG_REQ_arg_t, zb_zdo_mgmt_rtg_param_t, zb_zdo_mgmt_rtg_resp_t > {
+    using Base = request_cmd_process< ZDO_MGMT_RTG_REQ, S_ZDO_MGMT_RTG_REQ_arg_t, zb_zdo_mgmt_rtg_param_t, zb_zdo_mgmt_rtg_resp_t >;
+    static constexpr bool request_is_data = false;
+    // Route discovery can produce up to ZB_NWK_ROUTING_TABLE_SIZE entries;
+    // the LQI handler's 64-record cap is a safe upper bound for the wire
+    // buffer (stack tables are far smaller on this build).
+    static constexpr size_t additional_buffer_size = 64*sizeof(zb_zdo_routing_table_record_t);
+    static constexpr const char* name = "ZDO_MGMT_RTG_REQ";
+    static void format_request(zb_zdo_mgmt_rtg_param_t& req,const S_ZDO_MGMT_RTG_REQ_arg_t& arg) {
+    	req.dst_addr = arg.nwk;
+        req.start_index = arg.startIndex;
+    }
+    static uint8_t start_request(uint8_t buf) {
+        return zb_zdo_mgmt_rtg_req(buf,&Base::req_cb);
+    }
+    static uint16_t format_response(uint8_t* outdata,const zb_zdo_mgmt_rtg_resp_t* resp) {
+        auto len = Base::format_response(outdata,resp);
+        auto outwrite = &outdata[len];
+        auto src = reinterpret_cast<const zb_zdo_routing_table_record_t*>(resp+1);
+        auto cnt = resp->routing_table_list_count;
+        if (cnt > 64) {
+        	ESP_LOGE(TAG,"Truncate ZDO_MGMT_RTG_REQ %d",int(resp->routing_table_entries));
+        	cnt = 64;
+        	reinterpret_cast<zb_zdo_mgmt_rtg_resp_t*>(outdata)->routing_table_list_count = cnt;
+        }
+        for (uint8_t i=0;i<cnt;++i) {
+            memcpy(outwrite,src,sizeof(zb_zdo_routing_table_record_t));
+            outwrite += sizeof(zb_zdo_routing_table_record_t);
+            src++;
+        }
+        return outwrite-outdata;
+    }
+};
+
+// =====================================================================
+// GET_BUILD_INFO (0x009D) — firmware extension, stack-free (works in
+// boot-guard safe mode). Lets a remote operator identify exactly WHICH
+// image a flashed-once stick runs: firmware version, chip target and the
+// relevant build-option bitmask, plus the esp_app_desc identity string.
+//
+// Response body (after the common category+status pair):
+//   u32 fwVersion   (MAJOR.MINOR.BUILD encoding, same as GET_MODULE_VERSION)
+//   u8  target      0=ESP32-C6, 1=ESP32-C5, 2=ESP32-H2
+//   u8  features    bit0: NCP UART transport compiled in
+//                   bit1: XIAO external-antenna option
+//                   bit2: XIAO RF-switch detect option
+//                   bit3: status LED compiled in
+//   u8  str_len
+//   char str[str_len]  "<project> <app_version>; IDF <idf_ver>; built <date> <time>"
+// =====================================================================
+#include <esp_app_desc.h>
+
+template <>
+struct zb_ncp::cmd_handle<GET_BUILD_INFO> : immediate_cmd_process<GET_BUILD_INFO> {
+	static constexpr size_t STR_MAX = 96;
+	static constexpr size_t resp_buffer_size =
+		sizeof(generic_response_t) + 4 + 1 + 1 + 1 + STR_MAX;
+
+	static size_t process_immediate(const void *inbuffer, size_t inlen,
+	                                uint8_t* outdata, size_t outdata_size) {
+		auto r = reinterpret_cast<generic_response_t*>(outdata);
+		r->category = STATUS_CATEGORY_GENERIC;
+		r->status   = GENERIC_OK;
+		uint8_t* out = outdata + sizeof(generic_response_t);
+
+		uint32_t fw = (uint32_t(FW_VERSION_MAJOR) << 24)
+		            | (uint32_t(FW_VERSION_MINOR) << 16)
+		            | (uint32_t(FW_VERSION_BUILD) & 0xFFFF);
+		memcpy(out, &fw, 4); out += 4;
+
+#if CONFIG_IDF_TARGET_ESP32C6
+		*out++ = 0;
+#elif CONFIG_IDF_TARGET_ESP32C5
+		*out++ = 1;
+#elif CONFIG_IDF_TARGET_ESP32H2
+		*out++ = 2;
+#else
+		*out++ = 0xFF;
+#endif
+
+		uint8_t features = 0;
+#if CONFIG_NCP_UART_TRANSPORT
+		features |= 1 << 0;
+#endif
+#if CONFIG_NCP_XIAO_EXT_ANTENNA
+		features |= 1 << 1;
+#endif
+#if defined(CONFIG_NCP_XIAO_RF_SWITCH_DETECT) && CONFIG_NCP_XIAO_RF_SWITCH_DETECT
+		features |= 1 << 2;
+#endif
+#ifdef CONFIG_NCP_STATUS_LED
+		features |= 1 << 3;
+#endif
+		*out++ = features;
+
+		const esp_app_desc_t* app = esp_app_get_description();
+		// Format into an oversized local buffer first: the compiler knows the
+		// app-desc fields can total ~140 bytes and -Werror=format-truncation
+		// rejects a direct snprintf into the STR_MAX wire region.
+		char buf[160];
+		int n = snprintf(buf, sizeof(buf), "%s %s; IDF %s; built %s %s",
+		                 app->project_name, app->version, app->idf_ver,
+		                 app->date, app->time);
+		if (n < 0) n = 0;
+		if ((size_t)n >= sizeof(buf)) n = sizeof(buf) - 1;
+		size_t out_len = (size_t)n;
+		if (out_len > STR_MAX - 1) out_len = STR_MAX - 1;
+		*out++ = (uint8_t)out_len;
+		memcpy(out, buf, out_len);
+		out += out_len;
+		return out - outdata;
+	}
+};
+
+// =====================================================================
+// GET_DIAGNOSTICS (0x009E) — firmware extension, STACK-FREE (no zb_* calls,
+// no flash access, safe in boot-guard safe mode). One host command that
+// answers "is this stick alive and why does it look dead?" for a stick that
+// can never be OTA-updated. Companion of boot_guard (WEDGE-1).
+//
+// Response body (after the common category+status pair):
+//   u32 uptime_sec
+//   u32 min_free_heap_bytes
+//   u32 host_rx_bytes    qualified host->NCP bytes since boot (transport)
+//   u32 ncp_tx_bytes     NCP->host bytes since boot (transport)
+//   u32 ncp_tx_drops     NCP->host frames dropped (TX ring full / no listener)
+//   u8  reset_reason     esp_reset_reason() (1=poweron 3=sw 4=panic
+//                        5=int_wdt 6=task_wdt 7=other_wdt 9=brownout 11=usb)
+//   u8  safe_mode        boot-guard safe mode active
+//   u8  boot_fail_count  consecutive early-boot failures (boot_guard)
+//   u8  zboss_alive      ZBOSS reached SKIP_STARTUP this boot
+//   u8  net_state        coarse "network is up" flag (zb_ncp)
+//   u8  led_state        status LED enabled (SET_LED 0x009F / NVS; 0 when
+//                        the LED feature is not compiled in)
+// =====================================================================
+#include <esp_system.h>
+#include <esp_timer.h>
+#include <esp_heap_caps.h>
+#include "status_led.h"
+
+template <>
+struct zb_ncp::cmd_handle<GET_DIAGNOSTICS> : immediate_cmd_process<GET_DIAGNOSTICS> {
+	struct diag_resp_t {
+		uint32_t uptime_sec;
+		uint32_t min_free_heap;
+		uint32_t host_rx_bytes;
+		uint32_t ncp_tx_bytes;
+		uint32_t ncp_tx_drops;
+		uint8_t  reset_reason;
+		uint8_t  safe_mode;
+		uint8_t  boot_fail_count;
+		uint8_t  zboss_alive;
+		uint8_t  net_state;
+		uint8_t  led_state;
+	} __attribute__((packed)) __attribute__((aligned(1)));
+
+	static constexpr size_t resp_buffer_size = sizeof(generic_response_t) + sizeof(diag_resp_t);
+
+	static size_t process_immediate(const void *inbuffer, size_t inlen,
+	                                uint8_t* outdata, size_t outdata_size) {
+		auto r = reinterpret_cast<generic_response_t*>(outdata);
+		r->category = STATUS_CATEGORY_GENERIC;
+		r->status   = GENERIC_OK;
+		auto d = reinterpret_cast<diag_resp_t*>(outdata + sizeof(generic_response_t));
+		d->uptime_sec      = (uint32_t)(esp_timer_get_time() / 1000000ULL);
+		d->min_free_heap   = (uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_DEFAULT);
+		d->host_rx_bytes   = transport::stats().host_rx_bytes.load(std::memory_order_relaxed);
+		d->ncp_tx_bytes    = transport::stats().ncp_tx_bytes.load(std::memory_order_relaxed);
+		d->ncp_tx_drops    = transport::stats().ncp_tx_drops.load(std::memory_order_relaxed);
+		d->reset_reason    = (uint8_t)esp_reset_reason();
+		d->safe_mode       = boot_guard::safe_mode() ? 1 : 0;
+		d->boot_fail_count = boot_guard::failure_count();
+		d->zboss_alive     = boot_guard::zboss_alive() ? 1 : 0;
+		d->net_state       = zb_ncp::net_state();
+		d->led_state       = status_led::enabled();
+		return sizeof(generic_response_t) + sizeof(diag_resp_t);
+	}
+};
+
+// =====================================================================
+// SET_LED (0x009F) — firmware extension, stack-free (RMT + NVS only, no
+// zb_* calls), served in boot-guard safe mode as well: "blink so I can
+// find the stick" is a diagnostic of its own.
+//
+// Request payload:  u8 mode   0 = LED off, 1 = LED on, 2 = build default
+//                            (CONFIG_NCP_STATUS_LED).
+// The mode is persisted in NVS ("status_led"/"enable") and survives reboot.
+// Response body:    u8 state  effective state after the call (0/1).
+// No LED compiled in (GET_BUILD_INFO feature bit3 clear): responds with the
+// GENERIC_BLOCKED-style status and state=0 (mode 2 is accepted as a no-op).
+// =====================================================================
+#include "status_led.h"
+
+template <>
+struct zb_ncp::cmd_handle<SET_LED> : immediate_cmd_process<SET_LED> {
+	static constexpr size_t resp_buffer_size = sizeof(generic_response_t) + 1;
+
+	static size_t process_immediate(const void *inbuffer, size_t inlen,
+	                                uint8_t* outdata, size_t outdata_size) {
+		auto r = reinterpret_cast<generic_response_t*>(outdata);
+		r->category = STATUS_CATEGORY_GENERIC;
+		r->status   = GENERIC_OK;
+		uint8_t state = 0;
+		if (inlen >= 1) {
+			state = status_led::set_mode(static_cast<const uint8_t*>(inbuffer)[0]);
+		}
+		outdata[sizeof(generic_response_t)] = state;
+		return sizeof(generic_response_t) + 1;
+	}
+};

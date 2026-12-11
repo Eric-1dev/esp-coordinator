@@ -33,6 +33,8 @@
 
 <nav class="tabs" role="tablist">
   <button class="tab is-active" data-tab="status" role="tab" aria-selected="true">Статус</button>
+  <button class="tab" data-tab="traffic" role="tab" aria-selected="false">Нагрузка</button>
+  <button class="tab" data-tab="events" role="tab" aria-selected="false">События</button>
   <button class="tab" data-tab="network" role="tab" aria-selected="false">Настройки сети</button>
   <button class="tab" data-tab="firmware" role="tab" aria-selected="false">Прошивка</button>
 </nav>
@@ -57,6 +59,11 @@
         <h2><span class="icon">⇄</span> Мост</h2>
         <dl class="kv">
           <div><dt>TCP-клиент</dt><dd id="tcp-state">—</dd></div>
+          <div><dt>Адрес клиента</dt><dd id="tcp-peer" class="mono">—</dd></div>
+          <div><dt>Подключён</dt><dd id="tcp-since" class="mono">—</dd></div>
+          <div><dt>TCP принято</dt><dd id="tcp-rx" class="mono">—</dd></div>
+          <div><dt>TCP отправлено</dt><dd id="tcp-tx" class="mono">—</dd></div>
+          <div><dt>Скорость</dt><dd id="uart-rate" class="mono">—</dd></div>
           <div><dt>UART RX</dt><dd id="uart-rx" class="mono">—</dd></div>
           <div><dt>Потеряно</dt><dd id="uart-dropped" class="mono">—</dd></div>
           <div><dt>Свободно RAM</dt><dd id="heap" class="mono">—</dd></div>
@@ -82,6 +89,7 @@
       <div class="actions">
         <button class="btn" id="restart-btn" type="button">Перезагрузить</button>
         <button class="btn" id="radio-restart-btn" type="button">Перезагрузить радио</button>
+        <button class="btn" id="radio-led-btn" type="button">Статусный LED: …</button>
         <button class="btn btn-danger" id="factory-btn" type="button">Сброс к заводским</button>
       </div>
       <p class="hint">
@@ -90,6 +98,50 @@
         сопряжённые устройства не отвязываются; Zigbee2MQTT переподключится
         автоматически.
       </p>
+      <p class="hint">
+        «Статусный LED» включает/выключает WS2812-индикацию на радио
+        (команда SET_LED, выбор сохраняется в радио и переживает его
+        перезагрузку): белый мигает — загрузка, красный быстрый — safe mode,
+        синий — стек без сети, зелёный — сеть работает.
+      </p>
+    </article>
+  </section>
+
+  <!-- ─────────────────────────── Нагрузка ─────────────────────────── -->
+  <section class="panel" id="panel-traffic">
+    <article class="card">
+      <h2><span class="icon">≡</span> Нагрузка моста</h2>
+      <p class="hint">
+        Байты в минуту между хостом (Zigbee2MQTT) и радиомодулем за последние
+        6 часов. История считается на мосту и сбрасывается при перезагрузке.
+      </p>
+      <div class="chart" id="chart"><p class="hint">Загрузка…</p></div>
+      <div class="chart-tools">
+        <label class="check"><input type="checkbox" id="chart-log"><span>Лог-шкала</span></label>
+        <button class="btn btn-ghost" id="chart-csv-btn" type="button">Скачать CSV</button>
+      </div>
+      <div class="chart-legend">
+        <span class="legend-item"><i class="legend-swatch sw-rx"></i> радио → хост</span>
+        <span class="legend-item"><i class="legend-swatch sw-tx"></i> хост → радио</span>
+        <span class="legend-item"><i class="legend-swatch sw-drop"></i> потеряно</span>
+      </div>
+      <dl class="kv">
+        <div><dt>Пик (байт/мин)</dt><dd id="chart-peak" class="mono">—</dd></div>
+        <div><dt>Среднее</dt><dd id="chart-avg" class="mono">—</dd></div>
+        <div><dt>Точек</dt><dd id="chart-points" class="mono">—</dd></div>
+      </dl>
+    </article>
+  </section>
+
+  <!-- ─────────────────────────── События ─────────────────────────── -->
+  <section class="panel" id="panel-events">
+    <article class="card">
+      <h2><span class="icon">≡</span> Журнал событий</h2>
+      <p class="hint">
+        Последние 32 события на мосту: подключения Zigbee2MQTT, OTA,
+        перезагрузки. Хранится в памяти и сбрасывается при перезагрузке.
+      </p>
+      <div class="event-list" id="event-list"><p class="hint">Загрузка…</p></div>
     </article>
   </section>
 
@@ -205,7 +257,12 @@
 
       <div class="actions">
         <button class="btn btn-primary" id="ota-upload-btn" type="button" disabled>Прошить</button>
+        <button class="btn" id="ota-rollback-btn" type="button">Откатиться на предыдущий раздел</button>
       </div>
+      <p class="hint">
+        «Откатиться» переключает загрузку на предыдущий раздел, если в нём
+        лежит проверенная прошивка. Текущая при этом остаётся на месте.
+      </p>
 
       <p class="hint hint-warn">
         Не отключайте питание во время прошивки. После записи устройство
