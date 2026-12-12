@@ -12,7 +12,7 @@
 | `bridge/` | ESP32-WROOM-32 | Мост `TCP:6638 ⇄ UART1` + веб-UI (Wi-Fi/IP config, OTA, captive portal). C (`main/*.c`). |
 | `recovery/` | ESP32-WROOM-32 | Минимальное recovery-приложение для раздела `recovery_app` из `bridge/partitions.csv`: статус + OTA через веб. |
 
-`bridge` и `recovery` разделяют железо (кнопка recovery на GPIO32) и живут в одной flash-раскладке, но собираются отдельно.
+`bridge` и `recovery` разделяют железо (кнопка recovery на GPIO4) и живут в одной flash-раскладке, но собираются отдельно.
 
 ## Ключевые чтения перед работой
 

@@ -2,7 +2,7 @@
 #
 # Layout:
 #   recovery_app  immutable recovery application (app,test). The bootloader
-#                 boots it when GPIO32 is held low for 3 s after reset. OTA
+#                 boots it when GPIO4 is held low for 3 s after reset. OTA
 #                 never writes here, so a bad main image can always be replaced
 #                 over the recovery AP. (Label is recovery_app, not recovery:
 #                 "recovery" is also a bootloader subtype name, and

@@ -2,7 +2,7 @@
  * Recovery application for the Zigbee bridge.
  *
  * This image lives in the "recovery_app" (app,test) partition and is never written
- * by OTA. The second-stage bootloader boots it when GPIO32 is held low for
+ * by OTA. The second-stage bootloader boots it when GPIO4 is held low for
  * CONFIG_BOOTLOADER_HOLD_TIME_GPIO seconds after reset (CONFIG_BOOTLOADER_APP_TEST).
  *
  * Its only job is to bring up an open access point and a minimal HTTP page that

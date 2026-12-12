@@ -10,7 +10,7 @@ Zigbee-координатор на базе ESP32 с ZBOSS NCP, заточенн
 |---|---|---|
 | [`radio/`](radio/) | ESP32-C6 / C5 / H2 | Прошивка радиомодуля: ZBOSS NCP coordinator (USB-Serial/JTAG и/или UART, 115200 8N1). Говорит по протоколу ZBOSS NCP Serial Protocol с хостом (Zigbee2MQTT). Поддерживает до 200 прямых узлов, +20 dBm TX, нативный backup/restore сети (гибридный `coordinator_backup.json`: структурированный JSON Alliance + сырой NVRAM-блоб). |
 | [`bridge/`](bridge/) | ESP32-WROOM-32 | Wi-Fi↔UART мост: пробрасывает `tcp://<ip>:6638` на UART1 к ESP32-H2 (радиомодулю), веб-UI на :80 (настройка Wi-Fi/IP, OTA, перезагрузка радио). |
-| [`recovery/`](recovery/) | ESP32-WROOM-32 | Минимальное recovery-приложение: живёт в отдельном разделе `recovery_app` (в `bridge/partitions.csv`), запускается загрузчиком при удержании кнопки на GPIO32 ≥3 с при подаче питания. Даёт статус и OTA-прошивку через собственную веб-страницу — спасение, когда основная прошивка сломана. |
+| [`recovery/`](recovery/) | ESP32-WROOM-32 | Минимальное recovery-приложение: живёт в отдельном разделе `recovery_app` (в `bridge/partitions.csv`), запускается загрузчиком при удержании кнопки на GPIO4 ≥3 с при подаче питания. Даёт статус и OTA-прошивку через собственную веб-страницу — спасение, когда основная прошивка сломана. |
 
 Документация: [`docs/wiring.md`](docs/wiring.md) (распиновка, `docs/wiring.svg`), [`docs/troubleshooting.md`](docs/troubleshooting.md), [`radio/README.md`](radio/README.md) (подробно про координатор), [`radio/ZIGBEE2MQTT.md`](radio/ZIGBEE2MQTT.md) (интеграция с Z2M), [`bridge/README.md`](bridge/README.md) (мост и web UI, HTTP API).
 
@@ -43,7 +43,7 @@ idf.py build
 idf.py flash monitor
 ```
 
-`bridge/` и `recovery/` уже содержат `build/` с локальной конфигурацией; для bridge не забудьте при смене настроек бутлоадера (кнопка recovery на GPIO32) перепрошить и бутлоадер: `idf.py flash` (не только `app-flash`).
+`bridge/` и `recovery/` уже содержат `build/` с локальной конфигурацией; для bridge не забудьте при смене настроек бутлоадера (кнопка recovery на GPIO4) перепрошить и бутлоадер: `idf.py flash` (не только `app-flash`).
 
 ## Быстрый старт
 

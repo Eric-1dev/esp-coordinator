@@ -17,7 +17,7 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../bridge/partitions.csv"
 # bootloader is not part of the documented flashing flow, but if it is flashed
 # by mistake the recovery button keeps working.
 CONFIG_BOOTLOADER_APP_TEST=y
-CONFIG_BOOTLOADER_NUM_PIN_APP_TEST=32
+CONFIG_BOOTLOADER_NUM_PIN_APP_TEST=4
 CONFIG_BOOTLOADER_APP_TEST_PIN_LOW=y
 CONFIG_BOOTLOADER_HOLD_TIME_GPIO=3
 
