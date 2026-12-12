@@ -1,7 +1,7 @@
-# Bridge: ESP32-WROOM-32 DevKitC, raw TCP :6638 <-> UART1 (TX 25 / RX 26)
+# Bridge: ESP32-WROOM-32 (30-pin DevKit), raw TCP :6638 <-> UART1 (TX 25 / RX 26)
 CONFIG_IDF_TARGET="esp32"
 
-# DevKitC V4 has 4 MB flash.
+# The 30-pin DevKit has 4 MB flash.
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
 
@@ -13,8 +13,9 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # Recovery mode: hold GPIO4 low for 3 seconds after reset and the bootloader
 # boots the immutable app from the "recovery_app" (app,test) partition instead
 # of the OTA slot. OTA never touches that partition.
-# GPIO4 (IO4, J3-13 on the 38-pin DevKitC): not a strapping pin, not used by
-# the SPI flash and free on both WROOM and WROVER devkits.
+# GPIO4 (IO4, right header, 11th from the top on the 30-pin DevKit): not a
+# strapping pin, not used by the SPI flash and free on both WROOM and WROVER
+# devkits.
 CONFIG_BOOTLOADER_APP_TEST=y
 CONFIG_BOOTLOADER_NUM_PIN_APP_TEST=4
 CONFIG_BOOTLOADER_APP_TEST_PIN_LOW=y

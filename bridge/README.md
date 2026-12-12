@@ -73,15 +73,15 @@ DNS. Дальше значения можно поправить и сохран
 |---|---|---|
 | UART1 TX | **25** | H2 `GPIO23` (NCP RX) |
 | UART1 RX | **26** | H2 `GPIO22` (NCP TX) |
-| Recovery button | **4** | J3-13 (`IO4`) → кнопка на **GND**, держать 3 с при старте |
+| Recovery button | **4** | правый ряд, 11-й сверху (`IO4`) → кнопка на **GND**, держать 3 с при старте |
 | GND | — | общий |
 | 5V | — | общий (см. `docs/wiring.md`) |
 
 Пины и baud меняются в `idf.py menuconfig` → **Zigbee bridge**. Пин recovery
 задаётся в `menuconfig` → **Bootloader config** →
 `CONFIG_BOOTLOADER_NUM_PIN_APP_TEST` (по умолчанию 4); его изменение требует
-перепрошивки bootloader (`idf.py flash`). Если на вашей 30-пин плате нет
-`GPIO4`, выберите любой свободный пин. Bootloader сам включает внутреннюю
+перепрошивки bootloader (`idf.py flash`). Если на вашей плате этого вывода
+нет, выберите любой свободный пин. Bootloader сам включает внутреннюю
 подтяжку к 3.3 В, внешний резистор 10 кОм не обязателен.
 
 ## HTTP API
