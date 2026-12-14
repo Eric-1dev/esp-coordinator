@@ -26,14 +26,18 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
+#include "strip_led.h"
 
 static const char *TAG = "recovery";
 
 #define AP_SSID_PREFIX "zigbee-bridge-recovery"
 #define AP_CHANNEL 6
 #define AP_MAX_STA 4
+/* 11 dBm in 0.25 dBm units; see wifi_start_ap(). */
+#define AP_TX_POWER_QDBM (11 * 4)
 
 #define OTA_BUF_SIZE 4096
+#define OTA_REPORT_STEP (128 * 1024)
 
 extern const uint8_t index_html_start[] asm("_binary_index_html_start");
 extern const uint8_t index_html_end[] asm("_binary_index_html_end");
@@ -180,6 +184,8 @@ static esp_err_t ota_post(httpd_req_t *req)
         return send_error(req, "500 Internal Server Error",
                           "Не удалось начать обновление");
     }
+    ESP_LOGW(TAG, "OTA: writing %u bytes to %s", (unsigned)req->content_len,
+             update->label);
 
     char *buf = malloc(OTA_BUF_SIZE);
     if (buf == NULL) {
@@ -190,6 +196,7 @@ static esp_err_t ota_post(httpd_req_t *req)
 
     size_t remaining = (size_t)req->content_len;
     size_t written = 0;
+    size_t next_report = OTA_REPORT_STEP;
     int stalls = 0;
     esp_err_t fail = ESP_OK;
 
@@ -217,6 +224,11 @@ static esp_err_t ota_post(httpd_req_t *req)
         }
         written += (size_t)got;
         remaining -= (size_t)got;
+        if (written >= next_report) {
+            ESP_LOGW(TAG, "OTA: %u/%u bytes", (unsigned)written,
+                     (unsigned)req->content_len);
+            next_report += OTA_REPORT_STEP;
+        }
     }
 
     free(buf);
@@ -249,7 +261,7 @@ static esp_err_t ota_post(httpd_req_t *req)
     }
 
     ota_release();
-    ESP_LOGI(TAG, "OTA: %u bytes written to %s, rebooting",
+    ESP_LOGW(TAG, "OTA: %u bytes written to %s, rebooting",
              (unsigned)written, update->label);
 
     esp_err_t rc = send_ok(req);
@@ -323,6 +335,15 @@ static esp_err_t wifi_start_ap(void)
         return err;
     }
 
+    /* Every dBm of PA output costs current, and the recovery AP is used with
+     * the phone/laptop right next to the board. Cap the 20 dBm default: an
+     * upload also erases and writes the flash, and on a weak USB port the
+     * combined load is enough to trip the brownout detector mid-OTA. */
+    err = esp_wifi_set_max_tx_power(AP_TX_POWER_QDBM);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "max tx power: %s (staying at default)", esp_err_to_name(err));
+    }
+
     ESP_LOGW(TAG, "recovery AP \"%s\" is up, open http://192.168.4.1/", ssid);
     return ESP_OK;
 }
@@ -376,8 +397,19 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
+    esp_reset_reason_t reset_reason = esp_reset_reason();
     ESP_LOGW(TAG, "RECOVERY MODE, version %s, reset reason %d",
-             esp_app_get_description()->version, (int)esp_reset_reason());
+             esp_app_get_description()->version, (int)reset_reason);
+    if (reset_reason == ESP_RST_BROWNOUT) {
+        ESP_LOGW(TAG, "previous reset was a brownout: 3.3 V rail sagged, check 5 V supply/cable");
+    }
+
+    /* Red walking-dot indicator on the case LED strip (GPIO32), so recovery
+     * mode is obvious at a glance. Cosmetic: warn-only on failure. */
+    err = recovery_led_init();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "LED indicator disabled: %s", esp_err_to_name(err));
+    }
 
     ESP_ERROR_CHECK(wifi_start_ap());
     ESP_ERROR_CHECK(http_start());

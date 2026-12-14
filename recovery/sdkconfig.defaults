@@ -1,17 +1,22 @@
 # Recovery image for the ESP32-WROOM-32 bridge.
 #
-# The bootloader/partition table are built and flashed by the bridge project;
-# this project only produces the recovery application that is written to the
-# "recovery_app" (app,test) partition at 0x20000. It shares
-# ../bridge/partitions.csv so the partition API sees exactly the same layout as
-# the main firmware.
+# The bootloader/partition table on the device are built and flashed by the
+# bridge project; this project only produces the recovery application that is
+# written to the "recovery_app" partition at 0x20000.
+#
+# The build uses ./partitions_recovery.csv: identical layout to
+# ../bridge/partitions.csv, but recovery_app has subtype `factory`, so
+# `idf.py app-flash` targets 0x20000 automatically and can never overwrite
+# the bridge image in ota_0 (with the bridge's `test` table IDF would pick
+# ota_0 as the main app). At runtime the partition API reads the on-device
+# table from flash, so nothing changes for the running firmware.
 CONFIG_IDF_TARGET="esp32"
 
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
 
 CONFIG_PARTITION_TABLE_CUSTOM=y
-CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../bridge/partitions.csv"
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_recovery.csv"
 
 # Keep the bootloader options in sync with the bridge. This project's
 # bootloader is not part of the documented flashing flow, but if it is flashed
