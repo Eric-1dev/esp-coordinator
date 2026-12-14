@@ -11,9 +11,9 @@
 #include "freertos/task.h"
 
 #include "events.h"
-#include "radio_led.h"
 #include "radio_reset.h"
 #include "stats.h"
+#include "strip_led.h"
 #include "tcp_bridge.h"
 #include "uart_link.h"
 #include "web_ui.h"
@@ -44,8 +44,12 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
+    esp_reset_reason_t reset_reason = esp_reset_reason();
     ESP_LOGI(TAG, "zigbee bridge starting, reset reason: %d, free heap: %u",
-             (int)esp_reset_reason(), (unsigned)esp_get_free_heap_size());
+             (int)reset_reason, (unsigned)esp_get_free_heap_size());
+    if (reset_reason == ESP_RST_BROWNOUT) {
+        ESP_LOGW(TAG, "previous reset was a brownout: 3.3 V rail sagged, check 5 V supply/cable");
+    }
 
     /* Event log first so the boot record lands in the ring buffer. */
     events_init();
@@ -68,10 +72,10 @@ void app_main(void)
         ESP_LOGW(TAG, "radio reset init failed: %s", esp_err_to_name(rst_err));
     }
 
-    /* Status-LED toggle (SET_LED injection), same software-only approach. */
-    esp_err_t led_err = radio_led_init();
-    if (led_err != ESP_OK) {
-        ESP_LOGW(TAG, "radio LED control init failed: %s", esp_err_to_name(led_err));
+    /* WS2812B strip around the enclosure (RMT) + GPIO4 effect button. */
+    esp_err_t strip_err = strip_led_init();
+    if (strip_err != ESP_OK) {
+        ESP_LOGW(TAG, "strip LED init failed: %s", esp_err_to_name(strip_err));
     }
 
     ESP_ERROR_CHECK(tcp_bridge_start((uint16_t)CONFIG_BRIDGE_TCP_PORT));

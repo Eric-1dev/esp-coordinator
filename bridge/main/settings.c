@@ -23,7 +23,6 @@ void settings_defaults(bridge_settings_t *out)
 {
     memset(out, 0, sizeof(*out));
     out->dhcp = true;
-    out->radio_led_on = true;   /* radio firmware default (CONFIG_NCP_STATUS_LED=y) */
 }
 
 esp_err_t settings_load(bridge_settings_t *out)
@@ -50,11 +49,6 @@ esp_err_t settings_load(bridge_settings_t *out)
     uint8_t dhcp = 1;
     if (nvs_get_u8(h, "dhcp", &dhcp) == ESP_OK) {
         out->dhcp = dhcp != 0;
-    }
-
-    uint8_t led = 1;
-    if (nvs_get_u8(h, "radio_led", &led) == ESP_OK) {
-        out->radio_led_on = led != 0;
     }
 
     nvs_close(h);
@@ -88,9 +82,6 @@ esp_err_t settings_save(const bridge_settings_t *cfg)
     }
     if (err == ESP_OK) {
         err = nvs_set_u8(h, "dhcp", cfg->dhcp ? 1 : 0);
-    }
-    if (err == ESP_OK) {
-        err = nvs_set_u8(h, "radio_led", cfg->radio_led_on ? 1 : 0);
     }
     if (err == ESP_OK) {
         err = nvs_commit(h);

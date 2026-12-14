@@ -20,10 +20,10 @@
 #include "freertos/task.h"
 
 #include "events.h"
-#include "radio_led.h"
 #include "radio_reset.h"
 #include "settings.h"
 #include "stats.h"
+#include "strip_led.h"
 #include "tcp_bridge.h"
 #include "uart_link.h"
 #include "wifi_mgr.h"
@@ -287,7 +287,7 @@ static esp_err_t app_get(httpd_req_t *req)
 
 static esp_err_t status_get(httpd_req_t *req)
 {
-    char buf[2048];
+    char buf[2304];
     jw_t w;
     jw_init(&w, buf, sizeof(buf));
 
@@ -340,12 +340,15 @@ static esp_err_t status_get(httpd_req_t *req)
     jw_printf(&w, ",\"ota_available\":%s", next != NULL ? "true" : "false");
     jw_printf(&w, ",\"ota_slot_size\":%u", next != NULL ? (unsigned)next->size : 0);
     jw_printf(&w, ",\"radio_reset\":%s", radio_reset_available() ? "true" : "false");
-    bridge_settings_t scfg;
-    bool led = true;
-    if (settings_load(&scfg) == ESP_OK) {
-        led = scfg.radio_led_on;
-    }
-    jw_printf(&w, ",\"radio_led\":%s", led ? "true" : "false");
+
+    int strip_on = 0, strip_effect = 0, strip_bright = 0;
+    strip_led_state(&strip_on, &strip_effect, &strip_bright);
+    jw_printf(&w, ",\"strip_led\":%s", strip_led_available() ? "true" : "false");
+    jw_printf(&w, ",\"strip_on\":%s", strip_on ? "true" : "false");
+    jw_printf(&w, ",\"strip_effect\":%d", strip_effect);
+    jw_raw(&w, ",\"strip_effect_name\":");
+    jw_string(&w, strip_effect_name(strip_effect));
+    jw_printf(&w, ",\"strip_brightness\":%d", strip_bright);
     jw_raw(&w, "}");
 
     return send_json(req, "200 OK", &w);
@@ -701,6 +704,7 @@ static esp_err_t restart_post(httpd_req_t *req)
 static esp_err_t factory_post(httpd_req_t *req)
 {
     settings_erase();
+    strip_led_erase_state();
     ESP_LOGW(TAG, "factory reset requested, restarting");
     esp_err_t rc = send_ok(req);
     schedule_restart(500);
@@ -728,36 +732,53 @@ static esp_err_t radio_restart_post(httpd_req_t *req)
     return rc;
 }
 
-/* Runtime toggle of the radio's WS2812 status LED: SET_LED (0x009F) over the
- * UART link. Fire-and-forget like the radio restart; the state the UI shows
- * is the last commanded value persisted in bridge settings (the radio keeps
- * its own NVS copy and survives its own reboots). */
-static esp_err_t radio_led_post(httpd_req_t *req)
+/* WS2812B strip around the enclosure: on/effect/brightness, form-urlencoded,
+ * same style as the other posts. Any missing parameter keeps the current
+ * value (the UI normally sends all three together). State is persisted by
+ * strip_led_set() in its own NVS namespace. */
+static esp_err_t led_post(httpd_req_t *req)
 {
-    if (!radio_led_available()) {
-        return send_error(req, "409 Conflict", "Управление LED недоступно");
+    if (!strip_led_available()) {
+        return send_error(req, "409 Conflict", "Подсветка недоступна");
     }
 
     char body[BODY_MAX];
     if (read_body(req, body, sizeof(body)) != ESP_OK) {
         return send_error(req, "400 Bad Request", "Некорректный запрос");
     }
-    bool on = form_flag(body, "on");
 
-    esp_err_t err = radio_led_request(on);
+    int on = -1, effect = -1, brightness = -1;
+    char val[16];
+    if (form_value(body, "on", val, sizeof(val))) {
+        on = (strcmp(val, "1") == 0 || strcmp(val, "true") == 0 ||
+              strcmp(val, "on") == 0) ? 1 : 0;
+    }
+    if (form_value(body, "effect", val, sizeof(val))) {
+        effect = atoi(val);
+    }
+    if (form_value(body, "brightness", val, sizeof(val))) {
+        brightness = atoi(val);
+    }
+    if (on == -1 && effect == -1 && brightness == -1) {
+        return send_error(req, "400 Bad Request", "Нет параметров");
+    }
+
+    esp_err_t err = strip_led_set(on, effect, brightness);
+    if (err == ESP_ERR_INVALID_ARG) {
+        return send_error(req, "400 Bad Request",
+                          "Неверное значение эффекта или яркости");
+    }
     if (err != ESP_OK) {
-        return send_error(req, "502 Bad Gateway", "Не удалось отправить команду");
+        return send_error(req, "500 Internal Server Error",
+                          "Не удалось применить настройки");
     }
 
-    bridge_settings_t cfg;
-    if (settings_load(&cfg) == ESP_OK) {
-        cfg.radio_led_on = on;
-        settings_save(&cfg);
-    }
-    ESP_LOGI(TAG, "radio LED %s", on ? "on" : "off");
-
-    char resp[32];
-    snprintf(resp, sizeof(resp), "{\"led\":%s}", on ? "true" : "false");
+    int cur_on, cur_effect, cur_bright;
+    strip_led_state(&cur_on, &cur_effect, &cur_bright);
+    char resp[128];
+    snprintf(resp, sizeof(resp),
+             "{\"on\":%s,\"effect\":%d,\"brightness\":%d}",
+             cur_on ? "true" : "false", cur_effect, cur_bright);
     httpd_resp_set_type(req, "application/json; charset=utf-8");
     httpd_resp_sendstr(req, resp);
     return ESP_OK;
@@ -959,7 +980,7 @@ static esp_err_t fallback_get(httpd_req_t *req)
 esp_err_t web_ui_start(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 18;
+    config.max_uri_handlers = 19;
     config.max_open_sockets = 5;
     config.stack_size = 8192;
     config.lru_purge_enable = true;
@@ -984,7 +1005,7 @@ esp_err_t web_ui_start(void)
         { .uri = "/api/restart", .method = HTTP_POST, .handler = restart_post },
         { .uri = "/api/factory-reset", .method = HTTP_POST, .handler = factory_post },
         { .uri = "/api/radio/restart", .method = HTTP_POST, .handler = radio_restart_post },
-        { .uri = "/api/radio/led", .method = HTTP_POST, .handler = radio_led_post },
+        { .uri = "/api/led", .method = HTTP_POST, .handler = led_post },
         { .uri = "/api/ota", .method = HTTP_POST, .handler = ota_post },
         { .uri = "/api/ota/rollback", .method = HTTP_POST, .handler = ota_rollback_post },
         /* Must stay last: catches captive-portal probes and unknown paths. */

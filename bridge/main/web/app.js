@@ -44,6 +44,10 @@ const state = {
   prevCounters: null, /* { uart_rx, tcp_rx, tcp_tx, at } for rate calc */
   chart: null,        /* last rendered history for tooltip / CSV */
   chartLog: false,
+  stripAvail: false,  /* WS2812 strip driver running */
+  stripOn: true,
+  stripEffect: 0,
+  stripBright: 0,
 };
 
 const ota = {
@@ -250,12 +254,22 @@ function renderStatus(st) {
       : 'Сброс радио недоступен';
   }
 
-  const ledBtn = $('radio-led-btn');
-  if (ledBtn) {
-    state.radioLedOn = st.radio_led !== false;
-    ledBtn.textContent = state.radioLedOn
-      ? 'Статусный LED: включён'
-      : 'Статусный LED: выключен';
+  const stripBtn = $('strip-btn');
+  if (stripBtn) {
+    state.stripAvail = st.strip_led === true;
+    state.stripOn = st.strip_on !== false;
+    state.stripEffect = Number(st.strip_effect) || 0;
+    state.stripBright = Number(st.strip_brightness) || 0;
+    $('strip-controls').hidden = !state.stripAvail;
+    stripBtn.textContent = state.stripOn
+      ? 'Подсветка: включена'
+      : 'Подсветка: выключена';
+    /* Don't fight the user while a control has focus. */
+    const eff = $('strip-effect');
+    if (eff && document.activeElement !== eff) eff.value = String(state.stripEffect);
+    const br = $('strip-bright');
+    if (br && document.activeElement !== br) br.value = String(state.stripBright);
+    setText('strip-bright-val', state.stripBright ? state.stripBright + '%' : '—');
   }
 }
 
@@ -649,20 +663,39 @@ async function restartRadio() {
   }
 }
 
-async function toggleRadioLed() {
-  const btn = $('radio-led-btn');
-  btn.disabled = true;
-  const next = !state.radioLedOn;
+async function toggleStrip() {
+  const next = !state.stripOn;
   try {
-    await formPost('/api/radio/led', new URLSearchParams({ on: next ? '1' : '0' }));
-    state.radioLedOn = next;
-    btn.textContent = next ? 'Статусный LED: включён' : 'Статусный LED: выключен';
-    toast(next ? 'Статусный LED включён' : 'Статусный LED выключен', 'ok');
+    await formPost('/api/led', new URLSearchParams({ on: next ? '1' : '0' }));
+    state.stripOn = next;
+    toast(next ? 'Подсветка включена' : 'Подсветка выключена', 'ok');
   } catch (e) {
     toast(e.message, 'error', 6000);
-  } finally {
-    setTimeout(() => { btn.disabled = false; }, 500);
   }
+}
+
+async function setStripEffect(value) {
+  try {
+    await formPost('/api/led', new URLSearchParams({ effect: value }));
+    state.stripEffect = Number(value);
+  } catch (e) {
+    toast(e.message, 'error', 6000);
+  }
+}
+
+/* Slider fires many input events; only send the last one. */
+let stripBrightTimer = null;
+function queueStripBright(value) {
+  setText('strip-bright-val', value + '%');
+  clearTimeout(stripBrightTimer);
+  stripBrightTimer = setTimeout(async () => {
+    try {
+      await formPost('/api/led', new URLSearchParams({ brightness: value }));
+      state.stripBright = Number(value);
+    } catch (e) {
+      toast(e.message, 'error', 6000);
+    }
+  }, 300);
 }
 
 function watchReboot() {
@@ -888,8 +921,15 @@ function init() {
   $('save-btn').addEventListener('click', saveConfig);
   $('restart-btn').addEventListener('click', restartDevice);
   $('radio-restart-btn').addEventListener('click', restartRadio);
-  $('radio-led-btn').addEventListener('click', toggleRadioLed);
   $('factory-btn').addEventListener('click', factoryReset);
+
+  $('strip-btn').addEventListener('click', toggleStrip);
+  $('strip-effect').addEventListener('change', (event) => {
+    setStripEffect(event.target.value);
+  });
+  $('strip-bright').addEventListener('input', (event) => {
+    queueStripBright(event.target.value);
+  });
 
   $('ota-file').addEventListener('change', (event) => {
     selectOtaFile(event.target.files && event.target.files[0]);

@@ -89,7 +89,6 @@
       <div class="actions">
         <button class="btn" id="restart-btn" type="button">Перезагрузить</button>
         <button class="btn" id="radio-restart-btn" type="button">Перезагрузить радио</button>
-        <button class="btn" id="radio-led-btn" type="button">Статусный LED: …</button>
         <button class="btn btn-danger" id="factory-btn" type="button">Сброс к заводским</button>
       </div>
       <p class="hint">
@@ -98,12 +97,27 @@
         сопряжённые устройства не отвязываются; Zigbee2MQTT переподключится
         автоматически.
       </p>
-      <p class="hint">
-        «Статусный LED» включает/выключает WS2812-индикацию на радио
-        (команда SET_LED, выбор сохраняется в радио и переживает его
-        перезагрузку): белый мигает — загрузка, красный быстрый — safe mode,
-        синий — стек без сети, зелёный — сеть работает.
-      </p>
+      <div class="field" id="strip-controls" hidden>
+        <label>Подсветка корпуса (WS2812B на GPIO32)</label>
+        <div class="strip-row">
+          <button class="btn" id="strip-btn" type="button">Подсветка: …</button>
+          <select id="strip-effect" aria-label="Эффект подсветки">
+            <option value="0">Сплошная</option>
+            <option value="1">Радуга</option>
+            <option value="2">Дыхание</option>
+            <option value="3">Комета</option>
+            <option value="4">Искры</option>
+          </select>
+          <input type="range" id="strip-bright" min="0" max="100" step="5"
+                 aria-label="Яркость подсветки">
+          <span class="hint" id="strip-bright-val">…</span>
+        </div>
+        <p class="hint">
+          Короткое нажатие кнопки GPIO4 переключает эффект. 100 % на ползунке
+          — это 70 % реальной яркости (ограничение по току блока питания).
+          Настройки сохраняются в энергонезависимой памяти моста.
+        </p>
+      </div>
     </article>
   </section>
 

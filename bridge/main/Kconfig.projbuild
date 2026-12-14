@@ -37,4 +37,34 @@ menu "Zigbee bridge"
             Channel used by the fallback SoftAP. In AP+STA mode the AP follows
             the channel of the connected network.
 
+    config BRIDGE_STRIP_LED
+        bool "Enable WS2812B strip around the enclosure"
+        default y
+        help
+            Addressable LED ring on the data GPIO below, driven via RMT.
+            Short press of the button GPIO cycles the lighting effect;
+            on/effect/brightness are also controllable from the web UI and
+            persisted in NVS.
+
+    config BRIDGE_STRIP_LED_GPIO
+        int "Strip data GPIO"
+        range 0 39
+        default 32
+        depends on BRIDGE_STRIP_LED
+
+    config BRIDGE_STRIP_LED_COUNT
+        int "Number of LEDs in the strip"
+        range 1 64
+        default 14
+        depends on BRIDGE_STRIP_LED
+
+    config BRIDGE_STRIP_LED_BTN_GPIO
+        int "Effect button GPIO (short press cycles effect)"
+        range 0 39
+        default 4
+        help
+            Shares GPIO4 with the recovery button: the bootloader only uses
+            it for the 3 s hold at boot, so short-press polling here does
+            not conflict.
+
 endmenu
