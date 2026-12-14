@@ -72,33 +72,6 @@ menu "Zigbee Network Co-processor"
 
     endif
 
-    config NCP_STATUS_LED
-        bool "WS2812 status LED (board-configured GPIO)"
-        default y
-        help
-            Drive an on-board addressable WS2812 LED over RMT as a boot /
-            network status indicator for a headless coordinator: white slow
-            blink = booting (ZBOSS not alive), red fast blink = boot-guard
-            SAFE MODE, blue slow blink = ZBOSS up with no network on air,
-            green solid = network up. Stack-free pattern task; the NCP is
-            unaffected (a bad LED config only disables the LED).
-
-            ESP32-H2 SuperMini: WS2812 on GPIO8 (a strapping pin — the LED
-            data line must not be driven during reset, which this code
-            respects: the pad stays high-impedance until app_main). ESP32-H2/
-            C6 DevKit boards also wire their addressable LED to GPIO8.
-
-    config NCP_STATUS_LED_GPIO
-        int "WS2812 status LED GPIO"
-        depends on NCP_STATUS_LED
-        default 8
-        range 0 30
-        help
-            Data line of the WS2812. GPIO8 is correct for the ESP32-H2
-            SuperMini and the Espressif H2/C6 devkits. Keep the line low at
-            reset on strap-sensitive boards (this driver never drives the
-            pin before app_main, so the reset strap sampling is unaffected).
-
     config NCP_XIAO_EXT_ANTENNA
         bool "Seeed XIAO ESP32-C6: use the external (U.FL) antenna"
         depends on IDF_TARGET_ESP32C6

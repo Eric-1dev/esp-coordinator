@@ -3,7 +3,6 @@
 #include "transport.h"
 #include "protocol.h"
 #include "zb_ncp.h"
-#include "status_led.h"
 #include <nvs_flash.h>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
@@ -234,10 +233,6 @@ esp_err_t app::init() {
 	}
 	if (res != ESP_OK)
 		return res;
-	// NVS is mounted: apply the persisted status-LED enable flag (SET_LED
-	// 0x009F). Safe mode skips this -- the LED stays on its build-default
-	// boot patterns there, and the flag is applied at the next normal boot.
-	status_led::nvs_ready();
 	res = zb_ncp::init();
 	if (res != ESP_OK) {
 		return res;

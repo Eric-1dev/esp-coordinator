@@ -81,7 +81,7 @@ public:
 	// device can't saturate the shared 16-slot table into network-wide stalls.
 	static void request_watchdog_tick();
 
-	// Coarse network state for GET_DIAGNOSTICS / the status LED: 1 once the
+	// Coarse network state for GET_DIAGNOSTICS: 1 once the
 	// stack reports a running network (DEVICE_FIRST_START / DEVICE_REBOOT /
 	// successful NWK_FORMATION), 0 again on LEAVE. Written only from
 	// zboss_signal_handler (ZBOSS task), read lock-free. Stack-free accessor —

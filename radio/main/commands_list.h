@@ -122,11 +122,6 @@ COMMAND(NWK_START_WITHOUT_FORMATION,            0x041d)
     // 0x009x custom backup commands, far away from the spec-assigned ranges.
     COMMAND(GET_BUILD_INFO,                         0x009D)
     COMMAND(GET_DIAGNOSTICS,                        0x009E)
-    // SET_LED 0x009F: runtime enable/disable of the optional WS2812 status
-    // LED, persisted in NVS. Stack-free (RMT + NVS only), served in safe
-    // mode too — "blink so I can find the stick" works even there.
-    // Payload: u8 mode (0=off, 1=on, 2=build default). Response: u8 state.
-    COMMAND(SET_LED,                                0x009F)
     // NWK_NLME_ROUTER_START = 0x041e,
     // PARENT_LOST_IND = 0x0420,
     // PIM_START_TURBO_POLL_PACKETS = 0x0424,

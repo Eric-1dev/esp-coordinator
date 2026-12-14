@@ -3036,7 +3036,6 @@ struct zb_ncp::cmd_handle<ZDO_MGMT_RTG_REQ> : request_cmd_process< ZDO_MGMT_RTG_
 //   u8  features    bit0: NCP UART transport compiled in
 //                   bit1: XIAO external-antenna option
 //                   bit2: XIAO RF-switch detect option
-//                   bit3: status LED compiled in
 //   u8  str_len
 //   char str[str_len]  "<project> <app_version>; IDF <idf_ver>; built <date> <time>"
 // =====================================================================
@@ -3080,9 +3079,6 @@ struct zb_ncp::cmd_handle<GET_BUILD_INFO> : immediate_cmd_process<GET_BUILD_INFO
 #if defined(CONFIG_NCP_XIAO_RF_SWITCH_DETECT) && CONFIG_NCP_XIAO_RF_SWITCH_DETECT
 		features |= 1 << 2;
 #endif
-#ifdef CONFIG_NCP_STATUS_LED
-		features |= 1 << 3;
-#endif
 		*out++ = features;
 
 		const esp_app_desc_t* app = esp_app_get_description();
@@ -3122,13 +3118,10 @@ struct zb_ncp::cmd_handle<GET_BUILD_INFO> : immediate_cmd_process<GET_BUILD_INFO
 //   u8  boot_fail_count  consecutive early-boot failures (boot_guard)
 //   u8  zboss_alive      ZBOSS reached SKIP_STARTUP this boot
 //   u8  net_state        coarse "network is up" flag (zb_ncp)
-//   u8  led_state        status LED enabled (SET_LED 0x009F / NVS; 0 when
-//                        the LED feature is not compiled in)
 // =====================================================================
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <esp_heap_caps.h>
-#include "status_led.h"
 
 template <>
 struct zb_ncp::cmd_handle<GET_DIAGNOSTICS> : immediate_cmd_process<GET_DIAGNOSTICS> {
@@ -3143,7 +3136,6 @@ struct zb_ncp::cmd_handle<GET_DIAGNOSTICS> : immediate_cmd_process<GET_DIAGNOSTI
 		uint8_t  boot_fail_count;
 		uint8_t  zboss_alive;
 		uint8_t  net_state;
-		uint8_t  led_state;
 	} __attribute__((packed)) __attribute__((aligned(1)));
 
 	static constexpr size_t resp_buffer_size = sizeof(generic_response_t) + sizeof(diag_resp_t);
@@ -3164,39 +3156,7 @@ struct zb_ncp::cmd_handle<GET_DIAGNOSTICS> : immediate_cmd_process<GET_DIAGNOSTI
 		d->boot_fail_count = boot_guard::failure_count();
 		d->zboss_alive     = boot_guard::zboss_alive() ? 1 : 0;
 		d->net_state       = zb_ncp::net_state();
-		d->led_state       = status_led::enabled();
 		return sizeof(generic_response_t) + sizeof(diag_resp_t);
 	}
 };
 
-// =====================================================================
-// SET_LED (0x009F) — firmware extension, stack-free (RMT + NVS only, no
-// zb_* calls), served in boot-guard safe mode as well: "blink so I can
-// find the stick" is a diagnostic of its own.
-//
-// Request payload:  u8 mode   0 = LED off, 1 = LED on, 2 = build default
-//                            (CONFIG_NCP_STATUS_LED).
-// The mode is persisted in NVS ("status_led"/"enable") and survives reboot.
-// Response body:    u8 state  effective state after the call (0/1).
-// No LED compiled in (GET_BUILD_INFO feature bit3 clear): responds with the
-// GENERIC_BLOCKED-style status and state=0 (mode 2 is accepted as a no-op).
-// =====================================================================
-#include "status_led.h"
-
-template <>
-struct zb_ncp::cmd_handle<SET_LED> : immediate_cmd_process<SET_LED> {
-	static constexpr size_t resp_buffer_size = sizeof(generic_response_t) + 1;
-
-	static size_t process_immediate(const void *inbuffer, size_t inlen,
-	                                uint8_t* outdata, size_t outdata_size) {
-		auto r = reinterpret_cast<generic_response_t*>(outdata);
-		r->category = STATUS_CATEGORY_GENERIC;
-		r->status   = GENERIC_OK;
-		uint8_t state = 0;
-		if (inlen >= 1) {
-			state = status_led::set_mode(static_cast<const uint8_t*>(inbuffer)[0]);
-		}
-		outdata[sizeof(generic_response_t)] = state;
-		return sizeof(generic_response_t) + 1;
-	}
-};

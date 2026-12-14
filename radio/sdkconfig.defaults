@@ -33,8 +33,3 @@ CONFIG_ESP_CONSOLE_NONE=n
 CONFIG_ESP_CONSOLE_UART_DEFAULT=y
 CONFIG_ESP_CONSOLE_UART_NUM=0
 CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
-# WS2812 status LED (H2 SuperMini: GPIO8). Board-placed default: the LED is
-# harmless on boards without one and is the only local status indicator on a
-# flashed-once headless coordinator.
-CONFIG_NCP_STATUS_LED=y
-CONFIG_NCP_STATUS_LED_GPIO=8

@@ -50,7 +50,7 @@ void clear();
 uint8_t failure_count();
 
 // True once ZBOSS reached SKIP_STARTUP this boot (mark_zboss_alive ran).
-// Stack-free; lets GET_DIAGNOSTICS and the status LED tell "booting" from
+// Stack-free; lets GET_DIAGNOSTICS tell "booting" from
 // "up" without touching the stack.
 bool zboss_alive();
 

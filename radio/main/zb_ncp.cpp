@@ -441,11 +441,6 @@ void zb_ncp::on_rx_data(const void* data,size_t size) {
 			// stick remotely, without physical access.
 			cmd_handle<GET_DIAGNOSTICS>::process(cmd, buf, len);
 			break;
-		case SET_LED:
-			// Stack-free (RMT + NVS): toggling the status LED is also a
-			// diagnostic in itself ("blink so I can find the stick").
-			cmd_handle<SET_LED>::process(cmd, buf, len);
-			break;
 		default: {
 			uint8_t outdata[2+sizeof(zb_ncp::cmd_t)];
 			zb_ncp::cmd_t* out_cmd = reinterpret_cast<zb_ncp::cmd_t*>(outdata);
@@ -645,7 +640,7 @@ void zb_ncp::request_watchdog_tick() {
 }
 
 // Coarse network state (see zb_ncp.h). Written only from zboss_signal_handler
-// below (ZBOSS task), read lock-free by GET_DIAGNOSTICS and the status LED.
+// below (ZBOSS task), read lock-free by GET_DIAGNOSTICS.
 static std::atomic<uint8_t> s_net_state{0};
 
 uint8_t zb_ncp::net_state() {
@@ -769,7 +764,7 @@ extern "C" void zboss_signal_handler(zb_uint8_t param)
         if (success) {
             ESP_LOGI(TAG, "Device reboot complete");
             // Network resumed from NVRAM (or freshly formed and started) —
-            // the coarse "network is up" marker for GET_DIAGNOSTICS / LED.
+            // the coarse "network is up" marker for GET_DIAGNOSTICS.
             s_net_state.store(1, std::memory_order_relaxed);
             //zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_NETWORK_FORMATION);
         } else {
