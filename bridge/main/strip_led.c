@@ -3,7 +3,6 @@
 #include "sdkconfig.h"
 #ifdef CONFIG_BRIDGE_STRIP_LED
 
-#include <math.h>
 #include <string.h>
 
 #include "driver/gpio.h"
@@ -30,10 +29,8 @@ static const char *TAG = "strip_led";
 #define BTN_POLL_MS      50
 #define BTN_SHORT_MAX_MS 1000
 
-#define STRIP_PI 3.14159265f
-
 static const char *const EFFECT_NAMES[STRIP_EFFECT_COUNT] = {
-    "solid", "rainbow", "breath", "chase", "spark",
+    "solid", "rainbow", "flash", "chase", "spark",
 };
 
 static rmt_channel_handle_t s_chan = NULL;
@@ -193,22 +190,48 @@ static void render_task(void *arg)
             }
             break;
 
-        case STRIP_EFFECT_BREATH: {
-            uint16_t phase = t % 100; /* 5 s period at 50 ms frames */
-            float f = (1.0f - cosf(2.0f * STRIP_PI * phase / 100.0f)) / 2.0f;
-            uint16_t val = (uint16_t)(f * 255.0f);
+        case STRIP_EFFECT_FLASH: {
+            /* Strobe blinks: 1-2 random pixels flare at full value in a
+             * random hue for a single frame (~50 ms), everything else stays
+             * dark. Blinks fire once per randomised 200-300 ms gap. */
+            static uint8_t dark_left = 0;
+            uint8_t hits = 0;
+            uint16_t hit_idx[2];
+            uint8_t hit_hue[2];
+            if (dark_left == 0) {
+                hits = 1 + (uint8_t)(esp_random() % 2);
+                for (uint8_t k = 0; k < hits; k++) {
+                    hit_idx[k] = esp_random() % n;
+                    hit_hue[k] = (uint8_t)(esp_random() & 0xFF);
+                }
+                dark_left = 3 + (uint8_t)(esp_random() % 3); /* 4-6 frames to the next blink */
+            } else {
+                dark_left--;
+            }
             for (uint16_t i = 0; i < n; i++) {
-                put_mono(i, val, bright);
+                uint16_t val = 0;
+                uint16_t hue = 0;
+                for (uint8_t k = 0; k < hits; k++) {
+                    if (hit_idx[k] == i) {
+                        val = 255;
+                        hue = hit_hue[k];
+                    }
+                }
+                put_hsv(i, hue, val, bright);
             }
             break;
         }
 
         case STRIP_EFFECT_CHASE: {
+            /* Colourful comet: same head/tail falloff, but the tail carries
+             * a hue gradient (32 hues per pixel behind the head) and the
+             * head hue slowly cycles through the wheel (~4 s per turn). */
             uint16_t head = t % n;
+            uint16_t hue0 = (uint16_t)((t * 3) & 0xFF);
             for (uint16_t i = 0; i < n; i++) {
                 uint16_t d = (head + n - i) % n;
                 uint16_t val = d == 0 ? 255 : d == 1 ? 140 : d == 2 ? 60 : d == 3 ? 20 : 0;
-                put_mono(i, val, bright);
+                put_hsv(i, (uint16_t)((hue0 + d * 32) & 0xFF), val, bright);
             }
             break;
         }

@@ -1,6 +1,8 @@
 bridge/build/
 bridge/sdkconfig
 bridge/sdkconfig.old
+bridge/managed_components/
+bridge/dependencies.lock
 recovery/build/
 recovery/sdkconfig
 recovery/sdkconfig.old

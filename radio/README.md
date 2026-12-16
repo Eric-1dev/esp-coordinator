@@ -45,6 +45,37 @@ esptool.py -p /dev/ttyACM0 --chip esp32h2 write_flash 0x0 binaries/factory.bin
 
 Бинарь чип-специфичный (бутлоадер C5 на `0x2000`, C6/H2 — на `0x0`), пишется с `0x0`. Сборка: ESP-IDF v5.5+, `idf.py set-target esp32c6|c5|h2`, затем `idf.py build`.
 
+Сеть Zigbee (PAN/extPAN/канал/ключи/таблица соседей) хранится не в `nvs`, а в
+партиции `zb_storage` (`0x1FB000`…`0x1FF000`, 16 КБ; raw-бэкап `0x0099` — это
+`nvs` + `zb_storage`, 40 КБ). Прошивка сама NVRAM не стирает
+(`zb_set_nvram_erase_at_start(0)` в `main/zb_ncp.cpp`), поэтому обычное
+обновление сохраняет сеть и сопряжённые устройства:
+
+| Чем прошивать | Что пишется | Сеть |
+|---|---|---|
+| `idf.py app-flash` или `esptool write_flash 0x20000 build/esp-coordinator.bin` | только app | сохраняется |
+| `idf.py flash` | bootloader, partition table, otadata, app (`0x0`, `0x8000`, `0xF000`, `0x20000`) | сохраняется |
+| `esptool write_flash 0x0 binaries/factory-h2.bin` | слитый образ целиком (~740 КБ) | сохраняется: `nvs` на `0x9000` затирается 0xFF (там только флаг отложенного restore), а `zb_storage` не задевается |
+| веб-флешер (<https://install.busware.de/zboss/>, `html/`) | полный `eraseFlash()` перед записью: для USB-координатора esp-web-tools не опознаёт «ту же прошивку» (Improv нет), а в `html/manifest.json` нет `new_install_prompt_erase` | **стирается** |
+| `idf.py erase-flash` / `esptool erase_flash` | весь чип | **стирается** |
+| `NCP_RESET` options 1/2 (factory reset из Z2M) | `zb_storage` (+`nvs` при `options=2`) | **стирается** — это и есть явный factory reset |
+
+Если веб-флешер всё-таки показывает диалог «Erase device?» — снимите галочку,
+тогда запись пойдёт без стирания. Радио в любом случае перезагружается, так что
+Z2M на несколько секунд теряет NCP и может потребовать переподключения — на
+сохранность сети это не влияет.
+
+Перед прошивкой со стиранием (веб-флешер, `erase-flash`) снимите свежий
+`coordinator_backup.json`: после стирания чип поднимется factory-new, и
+стандартный Z2M сформирует новую сеть (устройства придётся сопрягать заново),
+а образ `ghcr.io/tostmann/zigbee2mqtt-esp32` восстановит raw-снапшот
+автоматически. Бэкап должен быть свежим, иначе end-device отвергнут
+координатора по replay-protection (см. [ZIGBEE2MQTT.md](ZIGBEE2MQTT.md)).
+
+Не прошивайте поверх работающей сети сборку с другой раскладкой разделов
+(другим адресом `zb_storage`): данные останутся на старом месте, ZBOSS
+прочитает пустую партицию и стартует factory-new.
+
 ## Экспериментальные варианты
 
 - **Wi-Fi-коексистенция** (ветка `wifi-coex`, только C6): координатор сам подключается к Wi-Fi и отдаёт NCP по TCP `:6638` (провижининг Improv, mDNS `esp-zboss-coord.local`). Одно радио на Wi-Fi+Zigbee — нестабильно по оценке Espressif, бэкап по TCP деградирован. Не для продакшна.

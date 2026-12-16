@@ -1,6 +1,7 @@
 /*
- * Recovery-mode LED indicator: one red dot walking along the WS2812B strip,
- * one end to the other and back, forever.
+ * Recovery-mode LED indicator: a red comet walking along the WS2812B strip,
+ * one end to the other and back, forever. Same tail falloff as the bridge's
+ * CHASE effect, but red and ping-pong instead of chasing around a ring.
  *
  * Kept deliberately minimal (no NVS, no buttons, no effect menu): the only
  * job is to signal that the board is in recovery. Same RMT bytes-encoder
@@ -18,7 +19,7 @@
 static const char *TAG = "recovery_led";
 
 /* Keep in sync with the bridge project's BRIDGE_STRIP_LED_COUNT. */
-#define LED_COUNT 14
+#define LED_COUNT 13
 #define LED_GPIO 32
 
 /* WS2812 timing at a 10 MHz RMT clock (tick = 100 ns); same values the
@@ -28,9 +29,14 @@ static const char *TAG = "recovery_led";
 #define WS_T1H 8    /* 0.8 us */
 #define WS_T1L 4    /* 0.4 us */
 
-#define LED_BRIGHT_PERCENT 50  /* ~10 mA for the one lit pixel */
-#define LED_STEP_MS 150        /* one pixel per step */
-#define LED_END_PAUSE_MS 350   /* linger at the ends so the turn is visible */
+#define LED_BRIGHT_PERCENT 50  /* ~10 mA for the brightest pixel */
+#define LED_STEP_MS 50         /* head advances one pixel per step (bridge pace) */
+#define LED_END_PAUSE_MS 150   /* brief linger at the ends so the turn is visible */
+
+/* Comet tail: same discrete falloff as the bridge's CHASE effect -- bright
+ * head plus three trailing pixels. Keep in sync with bridge/strip_led.c. */
+static const uint8_t TRAIL[] = { 255, 140, 60, 20 };
+#define TRAIL_LEN ((int)(sizeof(TRAIL) / sizeof(TRAIL[0])))
 
 static rmt_channel_handle_t s_chan = NULL;
 static rmt_encoder_handle_t s_enc = NULL;
@@ -50,22 +56,36 @@ static void send_frame(void)
     }
 }
 
+/* Paint the comet: scaled TRAIL[] profile starting at the head, trailing
+ * behind the direction of travel (dir = +1 towards higher indices, -1
+ * back), so the tail flips when the head turns around at an end. */
+static void render_comet(int head, int dir, uint8_t red)
+{
+    for (int i = 0; i < LED_COUNT; i++) {
+        int d = (head - i) * dir; /* pixels behind the head */
+        uint8_t v = 0;
+        if (d >= 0 && d < TRAIL_LEN) {
+            v = (uint8_t)(((unsigned)TRAIL[d] * red + 127) / 255);
+        }
+        s_frame[i * 3 + 0] = 0;  /* G */
+        s_frame[i * 3 + 1] = v;  /* R */
+        s_frame[i * 3 + 2] = 0;  /* B */
+    }
+}
+
 static void led_task(void *arg)
 {
     (void)arg;
     /* Ping-pong index: 0,1,..,N-1,N-2,..,1, then repeat. */
     const int period = 2 * (LED_COUNT - 1);
-    uint8_t red = (uint8_t)(((unsigned)255 * LED_BRIGHT_PERCENT + 50) / 100);
+    const uint8_t red = (uint8_t)(((unsigned)255 * LED_BRIGHT_PERCENT + 50) / 100);
     int beat = 0;
 
     for (;;) {
-        int pos = (beat < LED_COUNT) ? beat : period - beat;
+        bool forward = beat < LED_COUNT;
+        int pos = forward ? beat : period - beat;
 
-        memset(s_frame, 0, sizeof(s_frame));
-        uint8_t *px = &s_frame[pos * 3];
-        px[0] = 0;      /* G */
-        px[1] = red;    /* R */
-        px[2] = 0;      /* B */
+        render_comet(pos, forward ? 1 : -1, red);
         send_frame();
 
         bool at_end = (pos == 0) || (pos == LED_COUNT - 1);

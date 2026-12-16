@@ -48,12 +48,21 @@ const state = {
   stripOn: true,
   stripEffect: 0,
   stripBright: 0,
+  ws: null,           /* live status WebSocket (when available) */
+  wsRetryTimer: null,
 };
 
 const ota = {
   file: null,
   xhr: null,
   busy: false,
+};
+
+const backup = {
+  downloadBusy: false,
+  restoreFile: null,
+  restoreXhr: null,
+  restoreBusy: false,
 };
 
 /* ── Helpers ─────────────────────────────────────────────── */
@@ -127,13 +136,21 @@ function hideOverlay() {
 
 async function api(path, options = {}) {
   const res = await fetch(path, Object.assign({ cache: 'no-store' }, options));
+  if (res.status === 401) {
+    /* No session (expired, password changed): the server renders the login
+     * form at "/", so leave the SPA and let it take over. */
+    window.location.href = '/';
+    throw new Error('Требуется вход');
+  }
   const type = res.headers.get('content-type') || '';
   let data = {};
   if (type.includes('application/json')) {
     try { data = await res.json(); } catch (_) { data = {}; }
   }
   if (!res.ok) {
-    throw new Error(data.error || `Ошибка HTTP ${res.status}`);
+    const err = new Error(data.error || `Ошибка HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
@@ -150,11 +167,14 @@ function formPost(path, params) {
 
 async function refreshStatus() {
   if (state.saving) return;
+  /* While the WebSocket is alive, status arrives through it. */
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) return;
 
   try {
     const st = await api('/api/status');
     renderStatus(st);
-  } catch (_) {
+  } catch (e) {
+    if (e && e.message === 'Требуется вход') return;
     const pill = $('status-pill');
     pill.dataset.state = 'offline';
     setText('status-text', STATE_LABELS.offline);
@@ -172,6 +192,7 @@ function renderStatus(st) {
   setText('wifi-mask', st.netmask || '—');
   setText('wifi-gw', st.gateway || '—');
   setText('wifi-dns', st.dns || '—');
+  setText('mdns-name', st.mdns || '—');
 
   const rssi = $('wifi-rssi');
   if (st.rssi) {
@@ -271,6 +292,52 @@ function renderStatus(st) {
     if (br && document.activeElement !== br) br.value = String(state.stripBright);
     setText('strip-bright-val', state.stripBright ? state.stripBright + '%' : '—');
   }
+}
+
+/* ── Live status via WebSocket ───────────────────────────── */
+
+function wsAvailable() {
+  return typeof WebSocket !== 'undefined';
+}
+
+function connectStatusWs() {
+  if (!wsAvailable() || state.saving) return;
+  if (state.ws && (state.ws.readyState === WebSocket.OPEN ||
+                   state.ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  let ws;
+  try {
+    ws = new WebSocket(`${proto}://${location.host}/api/ws`);
+  } catch (_) {
+    scheduleWsReconnect();
+    return;
+  }
+  state.ws = ws;
+
+  ws.onmessage = (event) => {
+    try {
+      renderStatus(JSON.parse(event.data));
+    } catch (_) { /* ignore malformed frames */ }
+  };
+  ws.onclose = () => {
+    if (state.ws === ws) state.ws = null;
+    scheduleWsReconnect();
+  };
+  ws.onerror = () => {
+    try { ws.close(); } catch (_) { /* onclose will fire */ }
+  };
+}
+
+/* Polling keeps working as the fallback; retry the socket every 5 s. */
+function scheduleWsReconnect() {
+  if (state.wsRetryTimer !== null) return;
+  state.wsRetryTimer = setTimeout(() => {
+    state.wsRetryTimer = null;
+    connectStatusWs();
+  }, 5000);
 }
 
 /* ── Traffic history ─────────────────────────────────────── */
@@ -611,6 +678,71 @@ async function saveConfig() {
   }
 }
 
+/* ── Access (web auth) ───────────────────────────────────── */
+
+async function loadAccess() {
+  try {
+    const auth = await api('/api/auth');
+    $('auth-user').value = auth.user || '';
+    $('auth-pass').value = '';
+    $('auth-pass').placeholder = auth.enabled ? 'не менять' : 'задайте пароль';
+    setText('auth-state-hint', auth.enabled
+      ? `Сейчас: авторизация включена (логин «${auth.user}»)`
+      : 'Сейчас: авторизация выключена');
+    $('auth-disable-btn').disabled = !auth.enabled;
+    $('auth-logout-btn').hidden = !auth.enabled;
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+async function saveAuth() {
+  const user = $('auth-user').value.trim();
+  const params = new URLSearchParams();
+  if (!user) {
+    toast('Укажите логин или нажмите «Выключить авторизацию»', 'error');
+    return;
+  }
+  params.set('user', user);
+  const pass = $('auth-pass').value;
+  if (pass) {
+    params.set('password', pass);
+  } else {
+    params.set('password_keep', '1');
+  }
+
+  try {
+    const res = await formPost('/api/auth', params);
+    toast(res.enabled ? 'Авторизация включена' : 'Авторизация обновлена', 'ok');
+    $('auth-pass').value = '';
+    loadAccess();
+  } catch (e) {
+    toast(e.message, 'error', 6000);
+  }
+}
+
+async function disableAuth() {
+  if (!window.confirm(
+    'Выключить авторизацию веб-интерфейса?\n\n' +
+    'Любой в локальной сети получит доступ к настройкам и прошивке устройства.'
+  )) return;
+
+  try {
+    await formPost('/api/auth', new URLSearchParams({ disable: '1' }));
+    toast('Авторизация выключена', 'ok');
+    loadAccess();
+  } catch (e) {
+    toast(e.message, 'error', 6000);
+  }
+}
+
+async function logout() {
+  try {
+    await formPost('/api/logout', new URLSearchParams());
+  } catch (_) { /* the cookie may already be gone */ }
+  window.location.href = '/';
+}
+
 /* ── Maintenance ─────────────────────────────────────────── */
 
 async function restartDevice() {
@@ -829,6 +961,158 @@ function uploadFirmware() {
   xhr.send(file);
 }
 
+/* ── Radio backup / restore ─────────────────────────────── */
+
+function backupDownloadName() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `coordinator_backup_${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.json`;
+}
+
+async function downloadRadioBackup() {
+  if (backup.downloadBusy) return;
+  backup.downloadBusy = true;
+  const btn = $('backup-download-btn');
+  btn.disabled = true;
+  setText('backup-status', 'Чтение NVRAM радио… Zigbee2MQTT временно отключён.');
+  try {
+    const res = await fetch('/api/radio/backup', { cache: 'no-store' });
+    if (res.status === 401) {
+      window.location.href = '/';
+      return;
+    }
+    if (!res.ok) {
+      let msg = `Ошибка HTTP ${res.status}`;
+      try {
+        const data = await res.json();
+        if (data && data.error) msg = data.error;
+      } catch (_) { /* non-JSON error page */ }
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = backupDownloadName();
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    setText('backup-status',
+      `Готово: ${fmtBytes(blob.size)}. Zigbee2MQTT переподключится автоматически.`);
+    toast('Резервная копия скачана', 'ok');
+  } catch (e) {
+    setText('backup-status', '');
+    toast(e.message || 'Не удалось скачать резервную копию', 'error', 7000);
+  } finally {
+    backup.downloadBusy = false;
+    btn.disabled = false;
+  }
+}
+
+const RESTORE_BODY_MAX = 128 * 1024;
+const RADIO_RAW_SIZE = 0xA000;
+
+function selectRestoreFile(file) {
+  if (!file || backup.restoreBusy) return;
+  if (file.size > RESTORE_BODY_MAX) {
+    toast('Файл резервной копии слишком большой', 'error', 6000);
+    return;
+  }
+  if (/\.bin$/i.test(file.name) && file.size !== RADIO_RAW_SIZE) {
+    toast('Сырой образ NVRAM должен быть ровно 40 КБ', 'error', 6000);
+    return;
+  }
+  backup.restoreFile = file;
+  setText('restore-file-name', file.name);
+  setText('restore-file-size', fmtBytes(file.size));
+  $('restore-file-info').hidden = false;
+  $('restore-upload-btn').disabled = false;
+  $('restore-progress').hidden = true;
+  $('restore-progress-text').hidden = true;
+  $('restore-progress-bar').style.width = '0%';
+}
+
+function clearRestoreFile() {
+  if (backup.restoreBusy) return;
+  backup.restoreFile = null;
+  $('restore-file').value = '';
+  $('restore-file-info').hidden = true;
+  $('restore-upload-btn').disabled = true;
+  $('restore-progress').hidden = true;
+  $('restore-progress-text').hidden = true;
+  $('restore-progress-bar').style.width = '0%';
+}
+
+function setRestoreProgress(pct) {
+  const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+  $('restore-progress').hidden = false;
+  $('restore-progress-text').hidden = false;
+  $('restore-progress-bar').style.width = `${clamped}%`;
+  setText('restore-progress-text',
+    clamped >= 100 ? 'Запись в радио и ожидание перезагрузки…' : `${clamped}%`);
+}
+
+function restoreFailed(message) {
+  backup.restoreBusy = false;
+  backup.restoreXhr = null;
+  $('restore-upload-btn').disabled = !backup.restoreFile;
+  $('restore-clear-btn').disabled = false;
+  $('restore-progress').hidden = true;
+  $('restore-progress-text').hidden = true;
+  $('restore-progress-bar').style.width = '0%';
+  toast(message, 'error', 7000);
+}
+
+function uploadRestore() {
+  if (!backup.restoreFile || backup.restoreBusy) return;
+  const file = backup.restoreFile;
+  const ok = window.confirm(
+    `Восстановить сеть из ${file.name} (${fmtBytes(file.size)})?\n\n` +
+    'Текущая сетевая NVRAM радио будет перезаписана, Zigbee2MQTT временно ' +
+    'отключится, радио перезагрузится. Устройства Zigbee останутся сопряжёнными.'
+  );
+  if (!ok) return;
+
+  backup.restoreBusy = true;
+  $('restore-upload-btn').disabled = true;
+  $('restore-clear-btn').disabled = true;
+  setRestoreProgress(0);
+
+  const xhr = new XMLHttpRequest();
+  backup.restoreXhr = xhr;
+  xhr.open('POST', '/api/radio/restore');
+  xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+  xhr.upload.addEventListener('progress', (event) => {
+    if (!event.lengthComputable) return;
+    setRestoreProgress(Math.round((event.loaded / event.total) * 100));
+  });
+
+  xhr.addEventListener('load', () => {
+    let data = {};
+    try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) { data = {}; }
+
+    if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
+      backup.restoreBusy = false;
+      backup.restoreXhr = null;
+      $('restore-clear-btn').disabled = false;
+      $('restore-upload-btn').disabled = !backup.restoreFile;
+      $('restore-progress-bar').style.width = '100%';
+      setText('restore-progress-text',
+        'Готово: радио перезагружено, Zigbee2MQTT переподключится автоматически.');
+      toast('Резервная копия восстановлена', 'ok', 6000);
+      return;
+    }
+    restoreFailed(data.error || `Не удалось восстановить копию (HTTP ${xhr.status})`);
+  });
+
+  xhr.addEventListener('error', () => restoreFailed('Соединение прервано во время восстановления'));
+  xhr.addEventListener('abort', () => restoreFailed('Загрузка отменена'));
+
+  xhr.send(file);
+}
+
 /* ── Events log ──────────────────────────────────────────── */
 
 const EVENT_KINDS = {
@@ -904,6 +1188,7 @@ function switchTab(name) {
 
   state.activeTab = name;
   if (name === 'network') loadConfig();
+  if (name === 'access') loadAccess();
   if (name === 'traffic') loadTraffic();
   if (name === 'events') loadEvents();
 }
@@ -937,6 +1222,33 @@ function init() {
   $('ota-upload-btn').addEventListener('click', uploadFirmware);
   $('ota-clear-btn').addEventListener('click', clearOtaFile);
   $('ota-rollback-btn').addEventListener('click', otaRollback);
+
+  $('backup-download-btn').addEventListener('click', downloadRadioBackup);
+  $('restore-file').addEventListener('change', (event) => {
+    selectRestoreFile(event.target.files && event.target.files[0]);
+  });
+  $('restore-upload-btn').addEventListener('click', uploadRestore);
+  $('restore-clear-btn').addEventListener('click', clearRestoreFile);
+
+  const restoreDrop = $('restore-drop');
+  restoreDrop.addEventListener('dragenter', (event) => {
+    event.preventDefault();
+    if (!backup.restoreBusy) restoreDrop.classList.add('is-drag');
+  });
+  restoreDrop.addEventListener('dragover', (event) => {
+    event.preventDefault();
+    if (!backup.restoreBusy) restoreDrop.classList.add('is-drag');
+  });
+  ['dragleave', 'dragend'].forEach((name) => {
+    restoreDrop.addEventListener(name, () => restoreDrop.classList.remove('is-drag'));
+  });
+  restoreDrop.addEventListener('drop', (event) => {
+    event.preventDefault();
+    restoreDrop.classList.remove('is-drag');
+    if (backup.restoreBusy) return;
+    const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+    selectRestoreFile(file);
+  });
 
   $('chart-log').addEventListener('change', (event) => {
     state.chartLog = event.target.checked;
@@ -973,11 +1285,35 @@ function init() {
 
   $('open-network').addEventListener('change', syncOpenNetwork);
 
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) refreshStatus();
+  $('auth-save-btn').addEventListener('click', saveAuth);
+  $('auth-disable-btn').addEventListener('click', disableAuth);
+  $('auth-logout-btn').addEventListener('click', logout);
+  $('auth-pass-toggle').addEventListener('click', () => {
+    const input = $('auth-pass');
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    $('auth-pass-toggle').textContent = show ? 'Скрыть' : 'Показать';
   });
 
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      refreshStatus();
+      connectStatusWs();
+    }
+  });
+
+  /* The logout button lives in the topbar, so its visibility must be known
+   * on every tab, not just when the access panel is opened. */
+  loadAccess();
+
+  startDashboard();
+}
+
+/* Polling plus the WebSocket feed. Reached only with a valid session: the
+ * server hands out the dashboard only when it is authenticated. */
+function startDashboard() {
   refreshStatus();
+  connectStatusWs();
   state.pollTimer = setInterval(refreshStatus, 3000);
   /* Traffic chart: refresh only while its tab is open, once a minute. */
   state.trafficTimer = setInterval(() => {

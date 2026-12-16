@@ -20,6 +20,7 @@
 #include "freertos/task.h"
 
 #include "events.h"
+#include "radio_backup.h"
 #include "radio_reset.h"
 #include "settings.h"
 #include "stats.h"
@@ -27,6 +28,9 @@
 #include "tcp_bridge.h"
 #include "uart_link.h"
 #include "wifi_mgr.h"
+
+#include "mbedtls/base64.h"
+#include "psa/crypto.h"
 
 static const char *TAG = "web";
 
@@ -38,6 +42,8 @@ extern const uint8_t style_css_start[] asm("_binary_style_css_start");
 extern const uint8_t style_css_end[] asm("_binary_style_css_end");
 extern const uint8_t app_js_start[] asm("_binary_app_js_start");
 extern const uint8_t app_js_end[] asm("_binary_app_js_end");
+extern const uint8_t login_html_start[] asm("_binary_login_html_start");
+extern const uint8_t login_html_end[] asm("_binary_login_html_end");
 
 /* ------------------------------------------------------------------ */
 /* Small JSON writer                                                   */
@@ -161,6 +167,319 @@ static esp_err_t send_ok(httpd_req_t *req)
 }
 
 /* ------------------------------------------------------------------ */
+/* Radio backup/restore over the bridge UART                           */
+/* ------------------------------------------------------------------ */
+
+static bool auth_check(httpd_req_t *req);
+
+#define RADIO_RESTORE_BODY_MAX (128u * 1024u)
+
+static esp_err_t send_cstr_chunk(httpd_req_t *req, const char *s)
+{
+    return httpd_resp_send_chunk(req, s, (ssize_t)strlen(s));
+}
+
+static void hex_encode(const uint8_t *src, size_t len, char *dst)
+{
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+        dst[i * 2] = digits[src[i] >> 4];
+        dst[i * 2 + 1] = digits[src[i] & 0x0F];
+    }
+    dst[len * 2] = '\0';
+}
+
+static esp_err_t radio_backup_get(httpd_req_t *req)
+{
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+    if (radio_backup_busy()) {
+        return send_error(req, "409 Conflict", "Радио уже занято операцией");
+    }
+
+    uint8_t *raw = malloc(RADIO_BACKUP_RAW_SIZE);
+    if (raw == NULL) {
+        return send_error(req, "500 Internal Server Error", "Нет памяти для резервной копии");
+    }
+
+    radio_backup_info_t info;
+    esp_err_t err = radio_backup_read(raw, RADIO_BACKUP_RAW_SIZE, &info);
+    if (err != ESP_OK) {
+        free(raw);
+        ESP_LOGW(TAG, "radio backup failed: %s", esp_err_to_name(err));
+        if (err == ESP_ERR_INVALID_STATE) {
+            return send_error(req, "409 Conflict", "Радио уже занято операцией");
+        }
+        if (err == ESP_ERR_NOT_FOUND) {
+            return send_error(req, "409 Conflict",
+                              "Радио не в сети: резервная копия недоступна");
+        }
+        if (err == ESP_ERR_TIMEOUT) {
+            return send_error(req, "504 Gateway Timeout", "Радио не отвечает");
+        }
+        return send_error(req, "500 Internal Server Error",
+                          "Не удалось прочитать NVRAM радио");
+    }
+
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Content-Disposition",
+                       "attachment; filename=\"coordinator_backup.json\"");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    esp_err_t rc = send_cstr_chunk(req,
+        "{\n"
+        "  \"metadata\": {\n"
+        "    \"format\": \"zigpy/open-coordinator-backup\",\n"
+        "    \"version\": 1,\n"
+        "    \"source\": \"esp-coordinator-bridge\",\n"
+        "    \"internal\": { \"date\": \"1970-01-01T00:00:00.000Z\" }\n"
+        "  },\n"
+        "  \"stack_specific\": {\n"
+        "    \"zboss\": {\n"
+        "      \"raw_nvram\": \"");
+
+    /* 768 input bytes -> 1024 base64 chars, keeping each chunk a multiple
+     * of 3 bytes so the stream is one continuous valid base64 string. */
+    char enc[1030];
+    for (size_t off = 0; rc == ESP_OK && off < RADIO_BACKUP_RAW_SIZE;) {
+        size_t n = RADIO_BACKUP_RAW_SIZE - off;
+        if (n > 768) {
+            n = 768;
+        }
+        size_t olen = 0;
+        int brc = mbedtls_base64_encode((unsigned char *)enc, sizeof(enc), &olen,
+                                        raw + off, n);
+        if (brc != 0) {
+            rc = ESP_FAIL;
+            break;
+        }
+        rc = httpd_resp_send_chunk(req, enc, (ssize_t)olen);
+        off += n;
+    }
+    if (rc == ESP_OK) {
+        rc = send_cstr_chunk(req, "\"\n    }\n  }");
+    }
+
+    char part[256];
+    if (rc == ESP_OK && info.valid) {
+        if (info.has_coordinator_ieee) {
+            char hex[17];
+            hex_encode(info.coordinator_ieee, 8, hex);
+            snprintf(part, sizeof(part), ",\n  \"coordinator_ieee\": \"%s\"", hex);
+            rc = send_cstr_chunk(req, part);
+        }
+        if (rc == ESP_OK && info.has_pan_id) {
+            snprintf(part, sizeof(part), ",\n  \"pan_id\": \"%04x\"",
+                     (unsigned)info.pan_id);
+            rc = send_cstr_chunk(req, part);
+        }
+        if (rc == ESP_OK && info.has_extended_pan_id) {
+            char hex[17];
+            hex_encode(info.extended_pan_id, 8, hex);
+            snprintf(part, sizeof(part), ",\n  \"extended_pan_id\": \"%s\"", hex);
+            rc = send_cstr_chunk(req, part);
+        }
+        if (rc == ESP_OK && info.has_nwk_update_id) {
+            snprintf(part, sizeof(part), ",\n  \"nwk_update_id\": %u",
+                     (unsigned)info.nwk_update_id);
+            rc = send_cstr_chunk(req, part);
+        }
+        if (rc == ESP_OK) {
+            rc = send_cstr_chunk(req, ",\n  \"security_level\": 5");
+        }
+        if (rc == ESP_OK && info.has_channel) {
+            snprintf(part, sizeof(part),
+                     ",\n  \"channel\": %u,\n  \"channel_mask\": [%u]",
+                     (unsigned)info.channel, (unsigned)info.channel);
+            rc = send_cstr_chunk(req, part);
+        }
+        if (rc == ESP_OK && info.has_network_key) {
+            char keyhex[33];
+            hex_encode(info.network_key, 16, keyhex);
+            snprintf(part, sizeof(part),
+                     ",\n  \"network_key\": {\n"
+                     "    \"key\": \"%s\",\n"
+                     "    \"sequence_number\": %u,\n"
+                     "    \"frame_counter\": %lu\n"
+                     "  }",
+                     keyhex,
+                     (unsigned)(info.has_network_key_seq ? info.network_key_seq : 0),
+                     (unsigned long)(info.has_frame_counter ? info.frame_counter : 0));
+            rc = send_cstr_chunk(req, part);
+        }
+        if (rc == ESP_OK) {
+            rc = send_cstr_chunk(req, ",\n  \"devices\": [");
+            for (size_t i = 0; rc == ESP_OK && i < info.device_count; i++) {
+                char hex[17];
+                hex_encode(info.devices[i].ieee, 8, hex);
+                snprintf(part, sizeof(part),
+                         "%s\n    {\"nwk_address\": \"%04x\", "
+                         "\"ieee_address\": \"%s\", \"is_child\": true}",
+                         i ? "," : "", (unsigned)info.devices[i].nwk_address, hex);
+                rc = send_cstr_chunk(req, part);
+            }
+            if (rc == ESP_OK) {
+                rc = send_cstr_chunk(req, "\n  ]");
+            }
+        }
+    }
+
+    if (rc == ESP_OK) {
+        rc = send_cstr_chunk(req, "\n}\n");
+    }
+    if (rc == ESP_OK) {
+        rc = httpd_resp_send_chunk(req, NULL, 0);
+    }
+    free(raw);
+    return rc;
+}
+
+static esp_err_t radio_restore_post(httpd_req_t *req)
+{
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
+    /* The body may be abandoned on early errors; do not reuse this socket. */
+    httpd_resp_set_hdr(req, "Connection", "close");
+
+    if (radio_backup_busy()) {
+        return send_error(req, "409 Conflict", "Радио уже занято операцией");
+    }
+    if (req->content_len <= 0) {
+        return send_error(req, "400 Bad Request", "Пустой файл резервной копии");
+    }
+    if ((size_t)req->content_len > RADIO_RESTORE_BODY_MAX) {
+        return send_error(req, "413 Payload Too Large", "Файл резервной копии слишком большой");
+    }
+
+    const size_t total = (size_t)req->content_len;
+    uint8_t *body = malloc(total + 1);
+    if (body == NULL) {
+        return send_error(req, "500 Internal Server Error", "Нет памяти для загрузки");
+    }
+
+    size_t got_total = 0;
+    int stalls = 0;
+    while (got_total < total) {
+        int got = httpd_req_recv(req, (char *)body + got_total, total - got_total);
+        if (got == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++stalls >= 6) {
+                break;
+            }
+            continue;
+        }
+        stalls = 0;
+        if (got <= 0) {
+            break;
+        }
+        got_total += (size_t)got;
+    }
+    if (got_total != total) {
+        free(body);
+        return send_error(req, "400 Bad Request", "Не удалось прочитать файл");
+    }
+    body[total] = '\0';
+
+    uint8_t *decoded = NULL;
+    const uint8_t *raw = body;
+
+    size_t skip = 0;
+    while (skip < total && (body[skip] == ' ' || body[skip] == '\t' ||
+                            body[skip] == '\r' || body[skip] == '\n')) {
+        skip++;
+    }
+
+    if (skip < total && body[skip] == '{') {
+        const char *json = (const char *)body;
+        const char *key = strstr(json, "\"raw_nvram\"");
+        if (key == NULL) {
+            free(body);
+            return send_error(req, "422 Unprocessable Entity",
+                              "В JSON нет stack_specific.zboss.raw_nvram");
+        }
+        const char *p = key + strlen("\"raw_nvram\"");
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            p++;
+        }
+        if (*p != ':') {
+            free(body);
+            return send_error(req, "422 Unprocessable Entity",
+                              "Некорректный JSON резервной копии");
+        }
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            p++;
+        }
+        if (*p != '"') {
+            free(body);
+            return send_error(req, "422 Unprocessable Entity",
+                              "Некорректный raw_nvram в JSON");
+        }
+        p++;
+        const char *end = strchr(p, '"');
+        if (end == NULL || end == p) {
+            free(body);
+            return send_error(req, "422 Unprocessable Entity",
+                              "Пустой или повреждённый raw_nvram");
+        }
+
+        decoded = malloc(RADIO_BACKUP_RAW_SIZE);
+        if (decoded == NULL) {
+            free(body);
+            return send_error(req, "500 Internal Server Error", "Нет памяти для восстановления");
+        }
+        size_t olen = 0;
+        int brc = mbedtls_base64_decode(decoded, RADIO_BACKUP_RAW_SIZE, &olen,
+                                        (const unsigned char *)p, (size_t)(end - p));
+        if (brc != 0 || olen != RADIO_BACKUP_RAW_SIZE) {
+            free(decoded);
+            free(body);
+            return send_error(req, "422 Unprocessable Entity",
+                              "Некорректный raw_nvram (ожидается 40 КБ)");
+        }
+        free(body);
+        body = NULL;
+        raw = decoded;
+    } else if (total != RADIO_BACKUP_RAW_SIZE) {
+        free(body);
+        return send_error(req, "422 Unprocessable Entity",
+                          "Нужен coordinator_backup.json или сырой .bin на 40 КБ");
+    }
+
+    ESP_LOGI(TAG, "radio restore requested (%u bytes raw NVRAM)",
+             (unsigned)RADIO_BACKUP_RAW_SIZE);
+    esp_err_t err = radio_backup_restore(raw, RADIO_BACKUP_RAW_SIZE);
+    if (body != NULL) {
+        free(body);
+    }
+    if (decoded != NULL) {
+        free(decoded);
+    }
+
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "radio restore failed: %s", esp_err_to_name(err));
+        if (err == ESP_ERR_INVALID_STATE) {
+            return send_error(req, "409 Conflict", "Радио уже занято операцией");
+        }
+        if (err == ESP_ERR_TIMEOUT) {
+            return send_error(req, "504 Gateway Timeout",
+                              "Радио не отвечает во время восстановления");
+        }
+        if (err == ESP_ERR_INVALID_ARG || err == ESP_ERR_INVALID_SIZE) {
+            return send_error(req, "422 Unprocessable Entity",
+                              "Радио отклонило образ резервной копии");
+        }
+        return send_error(req, "500 Internal Server Error",
+                          "Не удалось восстановить резервную копию");
+    }
+
+    ESP_LOGI(TAG, "radio restore complete");
+    return send_ok(req);
+}
+
+/* ------------------------------------------------------------------ */
 /* Form body helpers                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -254,6 +573,190 @@ static bool valid_ipv4(const char *s)
 }
 
 /* ------------------------------------------------------------------ */
+/* HTTP Basic authentication                                          */
+/* ------------------------------------------------------------------ */
+
+#define AUTH_COOKIE "bridge_sess"
+#define AUTH_REALM  "Zigbee Bridge"
+
+/* Cached credentials; empty user = authentication disabled. Loaded at
+ * startup and updated by POST /api/auth (no reboot needed). */
+static char s_auth_user[SETTINGS_USER_MAX + 1];
+static char s_auth_pass[SETTINGS_PASSWORD_MAX + 1];
+
+/* Complete Set-Cookie value, rebuilt when the password changes. The HTTP
+ * server stores header strings by pointer, not by value: a stack buffer in
+ * the handler would dangle by the time the response is written (observed as
+ * an empty "Set-Cookie: " header). */
+static char s_cookie_hdr[96];
+
+/* Cache-busting id for the static assets: FNV-1a over the embedded css/js.
+ * Derived from the bytes that are actually served, so any asset change
+ * produces a new id even on incremental builds (the app descriptor's time
+ * field is not refreshed in that case). */
+static char s_build_id[17] = "dev";
+
+static void build_id_init(void)
+{
+    uint32_t h = 2166136261u;
+    const uint8_t *beg[2] = { style_css_start, app_js_start };
+    const uint8_t *end[2] = { style_css_end, app_js_end };
+    for (int p = 0; p < 2; p++) {
+        for (const uint8_t *q = beg[p]; q < end[p]; q++) {
+            h = (h ^ *q) * 16777619u;
+        }
+    }
+    snprintf(s_build_id, sizeof(s_build_id), "%08x", (unsigned)h);
+}
+
+/* Session cookie value derived from the password: stateless, and old
+ * cookies stop working as soon as the password changes. */
+static void auth_session_token(const char *pass, char out[33])
+{
+    uint8_t hash[32];
+    size_t hash_len = 0;
+    if (psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)pass, strlen(pass),
+                         hash, sizeof(hash), &hash_len) != PSA_SUCCESS ||
+        hash_len != sizeof(hash)) {
+        /* Should not happen; a zero hash keeps auth weak but working. */
+        memset(hash, 0, sizeof(hash));
+    }
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 16; i++) {
+        out[i * 2] = hex[hash[i] >> 4];
+        out[i * 2 + 1] = hex[hash[i] & 0x0F];
+    }
+    out[32] = '\0';
+}
+
+/* Rebuilds s_cookie_hdr after a credential change. */
+static void auth_cookie_update(void)
+{
+    char token[33];
+    auth_session_token(s_auth_pass, token);
+    snprintf(s_cookie_hdr, sizeof(s_cookie_hdr),
+             AUTH_COOKIE "=%s; Path=/; HttpOnly; SameSite=Strict", token);
+}
+
+static void auth_cache_load(void)
+{
+    /* PSA crypto is normally initialized by the Wi-Fi stack; this call is
+     * idempotent and keeps auth working even without it. */
+    psa_crypto_init();
+
+    bridge_settings_t cfg;
+    settings_load(&cfg);
+    strlcpy(s_auth_user, cfg.web_user, sizeof(s_auth_user));
+    strlcpy(s_auth_pass, cfg.web_pass, sizeof(s_auth_pass));
+    auth_cookie_update();
+}
+
+/* Length-aware constant-time comparison: the login form must not leak the
+ * password byte-by-byte through response timing. */
+static bool secrets_equal(const char *a, const char *b)
+{
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    volatile unsigned diff = (la != lb) ? 1u : 0u;
+    size_t n = la < lb ? la : lb;
+    for (size_t i = 0; i < n; i++) {
+        diff |= (unsigned)((unsigned char)a[i] ^ (unsigned char)b[i]);
+    }
+    return diff == 0;
+}
+
+static bool auth_basic_ok(const char *header)
+{
+    if (strncmp(header, "Basic ", 6) != 0) {
+        return false;
+    }
+    char decoded[SETTINGS_USER_MAX + SETTINGS_PASSWORD_MAX + 2];
+    size_t olen = 0;
+    if (mbedtls_base64_decode((unsigned char *)decoded, sizeof(decoded) - 1,
+                              &olen, (const unsigned char *)header + 6,
+                              strlen(header + 6)) != ESP_OK) {
+        return false;
+    }
+    decoded[olen] = '\0';
+
+    char expect[SETTINGS_USER_MAX + SETTINGS_PASSWORD_MAX + 2];
+    snprintf(expect, sizeof(expect), "%s:%s", s_auth_user, s_auth_pass);
+    return strcmp(decoded, expect) == 0;
+}
+
+static bool auth_cookie_ok(const char *header)
+{
+    char token[33];
+    auth_session_token(s_auth_pass, token);
+    size_t tlen = strlen(token);
+
+    /* Scan "name=value" pairs separated by ';' (browsers may pad with
+     * spaces); only this device's cookie name matters. */
+    const char *p = header;
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == ';') {
+            p++;
+        }
+        if (*p == '\0') {
+            return false;
+        }
+        const char *eq = strchr(p, '=');
+        const char *sep = strchr(p, ';');
+        if (eq == NULL || (sep != NULL && eq > sep)) {
+            return false;
+        }
+        if ((size_t)(eq - p) == strlen(AUTH_COOKIE) &&
+            strncmp(p, AUTH_COOKIE, eq - p) == 0) {
+            const char *val = eq + 1;
+            size_t val_len = sep != NULL ? (size_t)(sep - val) : strlen(val);
+            while (val_len > 0 && val[val_len - 1] == ' ') {
+                val_len--;
+            }
+            if (val_len == tlen && strncmp(val, token, tlen) == 0) {
+                return true;
+            }
+        }
+        if (sep == NULL) {
+            return false;
+        }
+        p = sep + 1;
+    }
+}
+
+/* Empty user = auth disabled; the open provisioning AP also stays free so a
+ * phone can configure a fresh device. */
+static bool auth_bypassed(void)
+{
+    return s_auth_user[0] == '\0' || wifi_mgr_ap_active();
+}
+
+/* Returns true when the request may proceed; otherwise a 401 challenge was
+ * sent. On Basic-auth success the session cookie is attached so later
+ * requests (and the WebSocket handshake) skip the browser prompt. */
+static bool auth_check(httpd_req_t *req)
+{
+    if (auth_bypassed()) {
+        return true;
+    }
+
+    char hdr[192];
+    if (httpd_req_get_hdr_value_str(req, "Authorization", hdr, sizeof(hdr)) == ESP_OK &&
+        auth_basic_ok(hdr)) {
+        httpd_resp_set_hdr(req, "Set-Cookie", s_cookie_hdr);
+        return true;
+    }
+
+    if (httpd_req_get_hdr_value_str(req, "Cookie", hdr, sizeof(hdr)) == ESP_OK &&
+        auth_cookie_ok(hdr)) {
+        return true;
+    }
+
+    httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"" AUTH_REALM "\"");
+    httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, NULL);
+    return false;
+}
+
+/* ------------------------------------------------------------------ */
 /* Static assets                                                       */
 /* ------------------------------------------------------------------ */
 
@@ -261,13 +764,79 @@ static esp_err_t send_asset(httpd_req_t *req, const char *type,
                             const uint8_t *start, const uint8_t *end)
 {
     httpd_resp_set_type(req, type);
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    /* The dashboard requests these with ?v=<build id>; a firmware update
+     * changes the URL, so the cache is safe and a reload is instant. */
+    httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=31536000, immutable");
     return httpd_resp_send(req, (const char *)start, (ssize_t)(end - start));
+}
+
+/* Sends an embedded asset, replacing every occurrence of `marker` with
+ * `value`. Chunked so the template is never copied into RAM. */
+static esp_err_t send_templated(httpd_req_t *req, const char *type,
+                                const uint8_t *start, const uint8_t *end,
+                                const char *marker, const char *value)
+{
+    httpd_resp_set_type(req, type);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    const char *beg = (const char *)start;
+    const char *last = (const char *)end;
+    size_t mlen = strlen(marker);
+    size_t vlen = strlen(value);
+    for (;;) {
+        const char *hit = NULL;
+        for (const char *q = beg; q + mlen <= last; q++) {
+            if (memcmp(q, marker, mlen) == 0) {
+                hit = q;
+                break;
+            }
+        }
+        if (hit == NULL) {
+            break;
+        }
+        if (hit > beg && httpd_resp_send_chunk(req, beg, hit - beg) != ESP_OK) {
+            return ESP_FAIL;
+        }
+        if (vlen > 0 && httpd_resp_send_chunk(req, value, vlen) != ESP_OK) {
+            return ESP_FAIL;
+        }
+        beg = hit + mlen;
+    }
+    if (last > beg) {
+        httpd_resp_send_chunk(req, beg, last - beg);
+    }
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+/* The server-rendered login form (web/login.html). `error` is one of our own
+ * fixed Russian strings, so inserting it into the template needs no escaping. */
+static esp_err_t send_login_page(httpd_req_t *req, const char *error)
+{
+    return send_templated(req, "text/html; charset=utf-8",
+                          login_html_start, login_html_end,
+                          "@ERROR@", error != NULL ? error : "");
+}
+
+/* The dashboard is cookie-only: Basic credentials cached by the browser must
+ * not silently bypass the login form. Basic auth stays valid for API clients
+ * (curl, OTA, Prometheus) through auth_check(). */
+static bool dashboard_allowed(httpd_req_t *req)
+{
+    if (auth_bypassed()) {
+        return true;
+    }
+    char hdr[192];
+    return httpd_req_get_hdr_value_str(req, "Cookie", hdr, sizeof(hdr)) == ESP_OK &&
+           auth_cookie_ok(hdr);
 }
 
 static esp_err_t index_get(httpd_req_t *req)
 {
-    return send_asset(req, "text/html; charset=utf-8", index_html_start, index_html_end);
+    if (!dashboard_allowed(req)) {
+        return send_login_page(req, NULL);
+    }
+    return send_templated(req, "text/html; charset=utf-8",
+                          index_html_start, index_html_end, "@V@", s_build_id);
 }
 
 static esp_err_t style_get(httpd_req_t *req)
@@ -285,11 +854,12 @@ static esp_err_t app_get(httpd_req_t *req)
 /* API                                                                 */
 /* ------------------------------------------------------------------ */
 
-static esp_err_t status_get(httpd_req_t *req)
+/* Builds the status JSON shared by GET /api/status and the WebSocket push.
+ * Returns the length, or (size_t)-1 when the buffer was too small. */
+static size_t build_status_json(char *buf, size_t cap)
 {
-    char buf[2304];
     jw_t w;
-    jw_init(&w, buf, sizeof(buf));
+    jw_init(&w, buf, cap);
 
     bridge_settings_t cfg;
     wifi_mgr_get_config(&cfg);
@@ -349,13 +919,40 @@ static esp_err_t status_get(httpd_req_t *req)
     jw_raw(&w, ",\"strip_effect_name\":");
     jw_string(&w, strip_effect_name(strip_effect));
     jw_printf(&w, ",\"strip_brightness\":%d", strip_bright);
+
+    char mdns_name[48];
+    snprintf(mdns_name, sizeof(mdns_name), "%s.local", CONFIG_BRIDGE_HOSTNAME);
+    jw_raw(&w, ",\"mdns\":");
+    jw_string(&w, mdns_name);
+
     jw_raw(&w, "}");
 
-    return send_json(req, "200 OK", &w);
+    return w.ok ? w.len : (size_t)-1;
+}
+
+static esp_err_t status_get(httpd_req_t *req)
+{
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
+    char buf[2304];
+    size_t len = build_status_json(buf, sizeof(buf));
+    if (len == (size_t)-1) {
+        return send_error(req, "500 Internal Server Error", "internal buffer overflow");
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, buf, (ssize_t)len);
 }
 
 static esp_err_t history_get(httpd_req_t *req)
 {
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
     /* Up to 6 h per request; the UI shows a day by polling ranges if needed. */
     static traffic_sample_t samples[360];
     size_t n = traffic_copy_history(samples, sizeof(samples) / sizeof(samples[0]));
@@ -410,6 +1007,10 @@ static esp_err_t history_get(httpd_req_t *req)
 
 static esp_err_t events_get(httpd_req_t *req)
 {
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
     /* Ring holds 32 records; one JSON object per event. */
     event_record_t events[32];
     size_t n = events_copy(events, sizeof(events) / sizeof(events[0]));
@@ -450,7 +1051,11 @@ static esp_err_t events_get(httpd_req_t *req)
 
 static esp_err_t config_get(httpd_req_t *req)
 {
-    char buf[512];
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
+    char buf[640];
     jw_t w;
     jw_init(&w, buf, sizeof(buf));
 
@@ -499,13 +1104,17 @@ static void schedule_restart(uint32_t delay_ms)
 
 static esp_err_t config_post(httpd_req_t *req)
 {
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
     char body[BODY_MAX];
     esp_err_t err = read_body(req, body, sizeof(body));
     if (err == ESP_ERR_INVALID_SIZE) {
-        return send_error(req, "413 Payload Too Large", "РЎР»РёС€РєРѕРј Р±РѕР»СЊС€РѕР№ Р·Р°РїСЂРѕСЃ");
+        return send_error(req, "413 Payload Too Large", "Слишком большой запрос");
     }
     if (err != ESP_OK) {
-        return send_error(req, "400 Bad Request", "РќРµ СѓРґР°Р»РѕСЃСЊ РїСЂРѕС‡РёС‚Р°С‚СЊ Р·Р°РїСЂРѕСЃ");
+        return send_error(req, "400 Bad Request", "Не удалось прочитать запрос");
     }
 
     bridge_settings_t cur;
@@ -514,10 +1123,10 @@ static esp_err_t config_post(httpd_req_t *req)
 
     char ssid[SETTINGS_SSID_MAX + 1];
     if (!form_value(body, "ssid", ssid, sizeof(ssid)) || ssid[0] == '\0') {
-        return send_error(req, "400 Bad Request", "РЈРєР°Р¶РёС‚Рµ РёРјСЏ СЃРµС‚Рё (SSID)");
+        return send_error(req, "400 Bad Request", "Укажите имя сети (SSID)");
     }
     if (strlen(ssid) > SETTINGS_SSID_MAX) {
-        return send_error(req, "400 Bad Request", "SSID РґР»РёРЅРЅРµРµ 32 Р±Р°Р№С‚");
+        return send_error(req, "400 Bad Request", "SSID длиннее 32 байт");
     }
     strlcpy(next.ssid, ssid, sizeof(next.ssid));
 
@@ -527,11 +1136,11 @@ static esp_err_t config_post(httpd_req_t *req)
         if (form_value(body, "password", pass, sizeof(pass))) {
             size_t len = strlen(pass);
             if (len > SETTINGS_PASSWORD_MAX) {
-                return send_error(req, "400 Bad Request", "РџР°СЂРѕР»СЊ РґР»РёРЅРЅРµРµ 64 СЃРёРјРІРѕР»РѕРІ");
+                return send_error(req, "400 Bad Request", "Пароль длиннее 64 символов");
             }
             if (len > 0 && len < 8) {
                 return send_error(req, "400 Bad Request",
-                                  "РџР°СЂРѕР»СЊ WPA2 РґРѕР»Р¶РµРЅ Р±С‹С‚СЊ РЅРµ РєРѕСЂРѕС‡Рµ 8 СЃРёРјРІРѕР»РѕРІ");
+                                  "Пароль WPA2 должен быть не короче 8 символов");
             }
             strlcpy(next.password, pass, sizeof(next.password));
         }
@@ -547,21 +1156,21 @@ static esp_err_t config_post(httpd_req_t *req)
             !form_value(body, "netmask", mask, sizeof(mask)) ||
             !form_value(body, "gateway", gw, sizeof(gw))) {
             return send_error(req, "400 Bad Request",
-                              "Р”Р»СЏ СЃС‚Р°С‚РёС‡РµСЃРєРѕРіРѕ IP РЅСѓР¶РЅС‹ Р°РґСЂРµСЃ, РјР°СЃРєР° Рё С€Р»СЋР·");
+                              "Для статического IP нужны адрес, маска и шлюз");
         }
         form_value(body, "dns", dns, sizeof(dns));
 
         if (!valid_ipv4(ip) || !valid_ipv4(mask) || !valid_ipv4(gw)) {
-            return send_error(req, "400 Bad Request", "РќРµРєРѕСЂСЂРµРєС‚РЅС‹Р№ IPv4-Р°РґСЂРµСЃ");
+            return send_error(req, "400 Bad Request", "Некорректный IPv4-адрес");
         }
         if (dns[0] != '\0' && !valid_ipv4(dns)) {
-            return send_error(req, "400 Bad Request", "РќРµРєРѕСЂСЂРµРєС‚РЅС‹Р№ DNS-Р°РґСЂРµСЃ");
+            return send_error(req, "400 Bad Request", "Некорректный DNS-адрес");
         }
 
         esp_ip4_addr_t a;
         esp_netif_str_to_ip4(ip, &a);
         if (a.addr == 0) {
-            return send_error(req, "400 Bad Request", "IP-Р°РґСЂРµСЃ РЅРµ РјРѕР¶РµС‚ Р±С‹С‚СЊ 0.0.0.0");
+            return send_error(req, "400 Bad Request", "IP-адрес не может быть 0.0.0.0");
         }
 
         strlcpy(next.ip, ip, sizeof(next.ip));
@@ -572,7 +1181,7 @@ static esp_err_t config_post(httpd_req_t *req)
 
     err = settings_save(&next);
     if (err != ESP_OK) {
-        return send_error(req, "500 Internal Server Error", "РќРµ СѓРґР°Р»РѕСЃСЊ СЃРѕС…СЂР°РЅРёС‚СЊ РЅР°СЃС‚СЂРѕР№РєРё");
+        return send_error(req, "500 Internal Server Error", "Не удалось сохранить настройки");
     }
 
     ESP_LOGI(TAG, "config saved: ssid=\"%s\", %s", next.ssid,
@@ -585,10 +1194,14 @@ static esp_err_t config_post(httpd_req_t *req)
 
 static esp_err_t lease_post(httpd_req_t *req)
 {
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
     char body[BODY_MAX];
     esp_err_t err = read_body(req, body, sizeof(body));
     if (err != ESP_OK) {
-        return send_error(req, "400 Bad Request", "РќРµ СѓРґР°Р»РѕСЃСЊ РїСЂРѕС‡РёС‚Р°С‚СЊ Р·Р°РїСЂРѕСЃ");
+        return send_error(req, "400 Bad Request", "Не удалось прочитать запрос");
     }
 
     bridge_settings_t cfg;
@@ -599,7 +1212,7 @@ static esp_err_t lease_post(httpd_req_t *req)
         strlcpy(ssid, cfg.ssid, sizeof(ssid));
     }
     if (ssid[0] == '\0') {
-        return send_error(req, "400 Bad Request", "РЎРЅР°С‡Р°Р»Р° СѓРєР°Р¶РёС‚Рµ РёРјСЏ СЃРµС‚Рё (SSID)");
+        return send_error(req, "400 Bad Request", "Сначала укажите имя сети (SSID)");
     }
 
     char pass[SETTINGS_PASSWORD_MAX + 1];
@@ -612,7 +1225,7 @@ static esp_err_t lease_post(httpd_req_t *req)
     err = wifi_mgr_probe_lease(ssid, pass, &lease, 15000);
     if (err != ESP_OK) {
         return send_error(req, "502 Bad Gateway",
-                          "РќРµ СѓРґР°Р»РѕСЃСЊ РїРѕР»СѓС‡РёС‚СЊ Р°РґСЂРµСЃ РїРѕ DHCP. РџСЂРѕРІРµСЂСЊС‚Рµ SSID Рё РїР°СЂРѕР»СЊ.");
+                          "Не удалось получить адрес по DHCP. Проверьте SSID и пароль.");
     }
 
     char buf[320];
@@ -639,16 +1252,20 @@ static int cmp_rssi(const void *a, const void *b)
 
 static esp_err_t scan_get(httpd_req_t *req)
 {
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
     wifi_ap_record_t *recs = NULL;
     uint16_t count = 0;
     esp_err_t err = wifi_mgr_scan(&recs, &count);
 
     if (err == ESP_ERR_WIFI_STATE) {
         return send_error(req, "409 Conflict",
-                          "Wi-Fi Р·Р°РЅСЏС‚ РїРѕРґРєР»СЋС‡РµРЅРёРµРј, РїРѕРІС‚РѕСЂРёС‚Рµ С‡РµСЂРµР· СЃРµРєСѓРЅРґСѓ");
+                          "Wi-Fi занят подключением, повторите через секунду");
     }
     if (err != ESP_OK) {
-        return send_error(req, "500 Internal Server Error", "РЎРєР°РЅРёСЂРѕРІР°РЅРёРµ РЅРµ СѓРґР°Р»РѕСЃСЊ");
+        return send_error(req, "500 Internal Server Error", "Сканирование не удалось");
     }
 
     const wifi_ap_record_t *sorted[40];
@@ -671,7 +1288,7 @@ static esp_err_t scan_get(httpd_req_t *req)
     char *buf = malloc(cap);
     if (buf == NULL) {
         free(recs);
-        return send_error(req, "500 Internal Server Error", "РќРµС‚ РїР°РјСЏС‚Рё");
+        return send_error(req, "500 Internal Server Error", "Нет памяти");
     }
 
     jw_t w;
@@ -696,6 +1313,10 @@ static esp_err_t scan_get(httpd_req_t *req)
 
 static esp_err_t restart_post(httpd_req_t *req)
 {
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
     esp_err_t rc = send_ok(req);
     schedule_restart(500);
     return rc;
@@ -703,6 +1324,10 @@ static esp_err_t restart_post(httpd_req_t *req)
 
 static esp_err_t factory_post(httpd_req_t *req)
 {
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
     settings_erase();
     strip_led_erase_state();
     ESP_LOGW(TAG, "factory reset requested, restarting");
@@ -716,8 +1341,12 @@ static esp_err_t factory_post(httpd_req_t *req)
  * Zigbee2MQTT reconnects to a freshly booted radio. */
 static esp_err_t radio_restart_post(httpd_req_t *req)
 {
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
     if (!radio_reset_available()) {
-        return send_error(req, "409 Conflict", "РЎР±СЂРѕСЃ СЂР°РґРёРѕ РЅРµРґРѕСЃС‚СѓРїРµРЅ");
+        return send_error(req, "409 Conflict", "Сброс радио недоступен");
     }
 
     esp_err_t rc = send_ok(req);
@@ -738,6 +1367,10 @@ static esp_err_t radio_restart_post(httpd_req_t *req)
  * strip_led_set() in its own NVS namespace. */
 static esp_err_t led_post(httpd_req_t *req)
 {
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
     if (!strip_led_available()) {
         return send_error(req, "409 Conflict", "Подсветка недоступна");
     }
@@ -788,6 +1421,10 @@ static esp_err_t led_post(httpd_req_t *req)
  * Used after a bad firmware upload: the old image stays intact in its slot. */
 static esp_err_t ota_rollback_post(httpd_req_t *req)
 {
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
     const esp_partition_t *running = esp_ota_get_running_partition();
     const esp_partition_t *other = esp_ota_get_next_update_partition(NULL);
 
@@ -850,27 +1487,31 @@ static void ota_release(void)
  * partition, validated by esp_ota_end(), then selected for the next boot. */
 static esp_err_t ota_post(httpd_req_t *req)
 {
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
     /* The body may be abandoned on error; do not reuse this socket. */
     httpd_resp_set_hdr(req, "Connection", "close");
 
     if (!ota_acquire()) {
-        return send_error(req, "409 Conflict", "РћР±РЅРѕРІР»РµРЅРёРµ СѓР¶Рµ РІС‹РїРѕР»РЅСЏРµС‚СЃСЏ");
+        return send_error(req, "409 Conflict", "Обновление уже выполняется");
     }
 
     const esp_partition_t *update = esp_ota_get_next_update_partition(NULL);
     if (update == NULL) {
         ota_release();
         return send_error(req, "409 Conflict",
-                          "Р’ СЌС‚РѕР№ РїСЂРѕС€РёРІРєРµ РЅРµС‚ РІС‚РѕСЂРѕРіРѕ OTA-СЂР°Р·РґРµР»Р°");
+                          "В этой прошивке нет второго OTA-раздела");
     }
     if (req->content_len <= 0) {
         ota_release();
-        return send_error(req, "400 Bad Request", "РџСѓСЃС‚РѕР№ С„Р°Р№Р» РїСЂРѕС€РёРІРєРё");
+        return send_error(req, "400 Bad Request", "Пустой файл прошивки");
     }
     if ((size_t)req->content_len > update->size) {
         ota_release();
         char msg[128];
-        snprintf(msg, sizeof(msg), "РћР±СЂР°Р· %u Р‘ Р±РѕР»СЊС€Рµ OTA-СЂР°Р·РґРµР»Р° %u Р‘",
+        snprintf(msg, sizeof(msg), "Образ %u Б больше OTA-раздела %u Б",
                  (unsigned)req->content_len, (unsigned)update->size);
         return send_error(req, "413 Payload Too Large", msg);
     }
@@ -881,14 +1522,14 @@ static esp_err_t ota_post(httpd_req_t *req)
         ESP_LOGE(TAG, "esp_ota_begin(%s): %s", update->label, esp_err_to_name(err));
         ota_release();
         return send_error(req, "500 Internal Server Error",
-                          "РќРµ СѓРґР°Р»РѕСЃСЊ РЅР°С‡Р°С‚СЊ РѕР±РЅРѕРІР»РµРЅРёРµ");
+                          "Не удалось начать обновление");
     }
 
     char *buf = malloc(OTA_BUF_SIZE);
     if (buf == NULL) {
         esp_ota_abort(handle);
         ota_release();
-        return send_error(req, "500 Internal Server Error", "РќРµС‚ РїР°РјСЏС‚Рё РґР»СЏ Р±СѓС„РµСЂР°");
+        return send_error(req, "500 Internal Server Error", "Нет памяти для буфера");
     }
 
     size_t remaining = (size_t)req->content_len;
@@ -928,7 +1569,7 @@ static esp_err_t ota_post(httpd_req_t *req)
         esp_ota_abort(handle);
         ota_release();
         ESP_LOGW(TAG, "OTA aborted after %u bytes", (unsigned)written);
-        return send_error(req, "500 Internal Server Error", "Р—Р°РіСЂСѓР·РєР° РїСЂРµСЂРІР°РЅР°");
+        return send_error(req, "500 Internal Server Error", "Загрузка прервана");
     }
 
     err = esp_ota_end(handle);
@@ -937,10 +1578,10 @@ static esp_err_t ota_post(httpd_req_t *req)
         ESP_LOGE(TAG, "esp_ota_end: %s", esp_err_to_name(err));
         if (err == ESP_ERR_OTA_VALIDATE_FAILED) {
             return send_error(req, "422 Unprocessable Entity",
-                              "Р¤Р°Р№Р» РЅРµ РїРѕС…РѕР¶ РЅР° РѕР±СЂР°Р· РїСЂРѕС€РёРІРєРё (РЅСѓР¶РµРЅ build/zigbee-bridge.bin)");
+                              "Файл не похож на образ прошивки (нужен build/zigbee-bridge.bin)");
         }
         return send_error(req, "500 Internal Server Error",
-                          "РќРµ СѓРґР°Р»РѕСЃСЊ РїСЂРѕРІРµСЂРёС‚СЊ РѕР±СЂР°Р·");
+                          "Не удалось проверить образ");
     }
 
     err = esp_ota_set_boot_partition(update);
@@ -948,7 +1589,7 @@ static esp_err_t ota_post(httpd_req_t *req)
         ota_release();
         ESP_LOGE(TAG, "esp_ota_set_boot_partition: %s", esp_err_to_name(err));
         return send_error(req, "500 Internal Server Error",
-                          "РќРµ СѓРґР°Р»РѕСЃСЊ РїРµСЂРµРєР»СЋС‡РёС‚СЊ Р·Р°РіСЂСѓР·РѕС‡РЅС‹Р№ СЂР°Р·РґРµР»");
+                          "Не удалось переключить загрузочный раздел");
     }
 
     ota_release();
@@ -964,14 +1605,338 @@ static esp_err_t ota_post(httpd_req_t *req)
 }
 
 /* ------------------------------------------------------------------ */
+/* Prometheus metrics                                                  */
+/* ------------------------------------------------------------------ */
+
+static esp_err_t metrics_get(httpd_req_t *req)
+{
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
+    uint32_t rx, tx, dropped;
+    traffic_get_totals(&rx, &tx, &dropped);
+    tcp_client_info_t tcp;
+    tcp_bridge_client_info(&tcp);
+
+    /* rx = radio -> host (UART RX), tx = host -> radio (TCP recv). */
+    char buf[2048];
+    int n = snprintf(buf, sizeof(buf),
+                     "# HELP bridge_uptime_seconds Seconds since boot.\n"
+                     "# TYPE bridge_uptime_seconds gauge\n"
+                     "bridge_uptime_seconds %lld\n"
+                     "# HELP bridge_free_heap_bytes Free heap.\n"
+                     "# TYPE bridge_free_heap_bytes gauge\n"
+                     "bridge_free_heap_bytes %u\n"
+                     "# HELP bridge_wifi_connected Wi-Fi station connected (1/0).\n"
+                     "# TYPE bridge_wifi_connected gauge\n"
+                     "bridge_wifi_connected %d\n"
+                     "# HELP bridge_wifi_rssi_dbm Wi-Fi signal; 0 when not connected.\n"
+                     "# TYPE bridge_wifi_rssi_dbm gauge\n"
+                     "bridge_wifi_rssi_dbm %d\n"
+                     "# HELP bridge_tcp_client_connected Zigbee2MQTT client connected (1/0).\n"
+                     "# TYPE bridge_tcp_client_connected gauge\n"
+                     "bridge_tcp_client_connected %d\n"
+                     "# HELP bridge_reset_reason Last reset reason (esp_reset_reason_t).\n"
+                     "# TYPE bridge_reset_reason gauge\n"
+                     "bridge_reset_reason %d\n"
+                     "# HELP bridge_radio_to_host_bytes_total Bytes radio -> host.\n"
+                     "# TYPE bridge_radio_to_host_bytes_total counter\n"
+                     "bridge_radio_to_host_bytes_total %u\n"
+                     "# HELP bridge_host_to_radio_bytes_total Bytes host -> radio.\n"
+                     "# TYPE bridge_host_to_radio_bytes_total counter\n"
+                     "bridge_host_to_radio_bytes_total %u\n"
+                     "# HELP bridge_dropped_bytes_total Bytes lost (no TCP client / UART overflow).\n"
+                     "# TYPE bridge_dropped_bytes_total counter\n"
+                     "bridge_dropped_bytes_total %u\n",
+                     (long long)(esp_timer_get_time() / 1000000LL),
+                     (unsigned)esp_get_free_heap_size(),
+                     wifi_mgr_connected() ? 1 : 0,
+                     wifi_mgr_rssi(),
+                     tcp.connected ? 1 : 0,
+                     (int)esp_reset_reason(),
+                     (unsigned)rx, (unsigned)tx, (unsigned)dropped);
+
+    if (n < 0 || (size_t)n >= sizeof(buf)) {
+        return send_error(req, "500 Internal Server Error", "metrics overflow");
+    }
+
+    httpd_resp_set_type(req, "text/plain; version=0.0.4; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, buf, (ssize_t)n);
+}
+
+/* ------------------------------------------------------------------ */
+/* Web access (Basic auth for API clients, form login for browsers)    */
+/* ------------------------------------------------------------------ */
+
+static esp_err_t redirect_to_root(httpd_req_t *req)
+{
+    httpd_resp_set_status(req, "303 See Other");
+    httpd_resp_set_hdr(req, "Location", "/");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+/* POST /api/login — target of the server-rendered login form. On success the
+ * same session cookie auth_check() accepts is set and the browser is sent to
+ * the dashboard; on failure the form is rendered again with an error. The
+ * response is never 401 + WWW-Authenticate here: a password form must not
+ * summon the browser's native Basic dialog. */
+static esp_err_t login_post(httpd_req_t *req)
+{
+    char body[BODY_MAX];
+    if (read_body(req, body, sizeof(body)) != ESP_OK) {
+        return send_login_page(req, "Не удалось прочитать запрос");
+    }
+
+    /* With auth disabled there is nothing to log into. */
+    if (auth_bypassed()) {
+        return redirect_to_root(req);
+    }
+
+    char user[SETTINGS_USER_MAX + 1];
+    char pass[SETTINGS_PASSWORD_MAX + 1];
+    form_value(body, "user", user, sizeof(user));
+    form_value(body, "password", pass, sizeof(pass));
+
+    if (!secrets_equal(user, s_auth_user) || !secrets_equal(pass, s_auth_pass)) {
+        return send_login_page(req, "Неверный логин или пароль");
+    }
+
+    httpd_resp_set_hdr(req, "Set-Cookie", s_cookie_hdr);
+    return redirect_to_root(req);
+}
+
+/* Clears the session cookie so the browser returns to the login form. */
+static esp_err_t logout_post(httpd_req_t *req)
+{
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+    httpd_resp_set_hdr(req, "Set-Cookie",
+                       AUTH_COOKIE "=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
+    return send_ok(req);
+}
+
+static esp_err_t auth_get(httpd_req_t *req)
+{
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
+    char buf[160];
+    jw_t w;
+    jw_init(&w, buf, sizeof(buf));
+    jw_raw(&w, "{\"ok\":true,\"enabled\":");
+    jw_printf(&w, "%s", s_auth_user[0] != '\0' ? "true" : "false");
+    jw_raw(&w, ",\"user\":");
+    jw_string(&w, s_auth_user);
+    jw_raw(&w, "}");
+    return send_json(req, "200 OK", &w);
+}
+
+/* Set or clear the login. Takes effect immediately, no reboot: the password
+ * lives in NVS and every request is checked against it. */
+static esp_err_t auth_post(httpd_req_t *req)
+{
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
+    char body[BODY_MAX];
+    esp_err_t err = read_body(req, body, sizeof(body));
+    if (err != ESP_OK) {
+        return send_error(req, "400 Bad Request", "Не удалось прочитать запрос");
+    }
+
+    bridge_settings_t cfg;
+    wifi_mgr_get_config(&cfg);
+
+    if (form_flag(body, "disable")) {
+        cfg.web_user[0] = '\0';
+        cfg.web_pass[0] = '\0';
+    } else {
+        char user[SETTINGS_USER_MAX + 1];
+        if (!form_value(body, "user", user, sizeof(user)) || user[0] == '\0') {
+            return send_error(req, "400 Bad Request", "Укажите логин");
+        }
+        if (strlen(user) > SETTINGS_USER_MAX) {
+            return send_error(req, "400 Bad Request", "Логин длиннее 32 символов");
+        }
+        strlcpy(cfg.web_user, user, sizeof(cfg.web_user));
+
+        bool keep_password = form_flag(body, "password_keep");
+        if (!keep_password) {
+            char pass[SETTINGS_PASSWORD_MAX + 1];
+            if (form_value(body, "password", pass, sizeof(pass))) {
+                if (strlen(pass) > SETTINGS_PASSWORD_MAX) {
+                    return send_error(req, "400 Bad Request", "Пароль длиннее 64 символов");
+                }
+                strlcpy(cfg.web_pass, pass, sizeof(cfg.web_pass));
+            } else if (cfg.web_pass[0] == '\0') {
+                return send_error(req, "400 Bad Request", "Задайте пароль логина");
+            }
+        }
+    }
+
+    err = settings_save(&cfg);
+    if (err != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "Не удалось сохранить настройки");
+    }
+
+    strlcpy(s_auth_user, cfg.web_user, sizeof(s_auth_user));
+    strlcpy(s_auth_pass, cfg.web_pass, sizeof(s_auth_pass));
+    ESP_LOGI(TAG, "web auth: %s", s_auth_user[0] != '\0' ? "enabled" : "disabled");
+
+    /* A new password invalidates every existing cookie; re-issue this
+     * browser's session so the person who just changed it stays logged in. */
+    auth_cookie_update();
+    if (s_auth_user[0] != '\0') {
+        httpd_resp_set_hdr(req, "Set-Cookie", s_cookie_hdr);
+    }
+
+    char buf[96];
+    jw_t w;
+    jw_init(&w, buf, sizeof(buf));
+    jw_raw(&w, "{\"ok\":true,\"enabled\":");
+    jw_printf(&w, "%s", s_auth_user[0] != '\0' ? "true" : "false");
+    jw_raw(&w, "}");
+    return send_json(req, "200 OK", &w);
+}
+
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+/* ------------------------------------------------------------------ */
+/* WebSocket live status                                               */
+/* ------------------------------------------------------------------ */
+
+#define WS_MAX_CLIENTS 4
+
+static httpd_handle_t s_httpd;
+static int s_ws_fd[WS_MAX_CLIENTS];
+static SemaphoreHandle_t s_ws_lock;
+
+static void ws_register(int fd)
+{
+    xSemaphoreTake(s_ws_lock, portMAX_DELAY);
+    for (int i = 0; i < WS_MAX_CLIENTS; i++) {
+        if (s_ws_fd[i] == fd) {
+            break; /* already registered */
+        }
+        if (s_ws_fd[i] == -1) {
+            s_ws_fd[i] = fd;
+            break;
+        }
+    }
+    xSemaphoreGive(s_ws_lock);
+}
+
+static void ws_unregister(int fd)
+{
+    xSemaphoreTake(s_ws_lock, portMAX_DELAY);
+    for (int i = 0; i < WS_MAX_CLIENTS; i++) {
+        if (s_ws_fd[i] == fd) {
+            s_ws_fd[i] = -1;
+            break;
+        }
+    }
+    xSemaphoreGive(s_ws_lock);
+}
+
+/* Runs before the 101 handshake: reject unauthenticated upgrades. The
+ * browser's session cookie travels with the handshake automatically. */
+#ifdef CONFIG_HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT
+static esp_err_t ws_pre_handshake_cb(httpd_req_t *req)
+{
+    if (!auth_check(req)) {
+        return ESP_FAIL;
+    }
+    ws_register(httpd_req_to_sockfd(req));
+    return ESP_OK;
+}
+#endif
+
+/* Called once per received frame (the server answers PING/CLOSE itself). */
+static esp_err_t ws_handler(httpd_req_t *req)
+{
+    httpd_ws_frame_t frame = {
+        .final = true,
+        .fragmented = false,
+        .type = HTTPD_WS_TYPE_TEXT,
+    };
+    uint8_t buf[32];
+    frame.payload = buf;
+
+    if (httpd_ws_recv_frame(req, &frame, sizeof(buf)) != ESP_OK) {
+        ws_unregister(httpd_req_to_sockfd(req));
+    }
+    return ESP_OK;
+}
+
+/* Push the status JSON to every connected client every 2 s. A dead socket
+ * is dropped here, which also cleans up after abrupt client disconnects. */
+static void ws_push_task(void *arg)
+{
+    (void)arg;
+    static char buf[2560];
+
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(2000));
+
+        xSemaphoreTake(s_ws_lock, portMAX_DELAY);
+        int fds[WS_MAX_CLIENTS];
+        memcpy(fds, s_ws_fd, sizeof(fds));
+        xSemaphoreGive(s_ws_lock);
+
+        bool any = false;
+        for (int i = 0; i < WS_MAX_CLIENTS; i++) {
+            if (fds[i] != -1) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) {
+            continue;
+        }
+
+        size_t len = build_status_json(buf, sizeof(buf));
+        if (len == (size_t)-1) {
+            continue;
+        }
+
+        httpd_ws_frame_t frame = {
+            .final = true,
+            .fragmented = false,
+            .type = HTTPD_WS_TYPE_TEXT,
+            .payload = (uint8_t *)buf,
+            .len = len,
+        };
+        for (int i = 0; i < WS_MAX_CLIENTS; i++) {
+            if (fds[i] == -1) {
+                continue;
+            }
+            if (httpd_ws_send_data(s_httpd, fds[i], &frame) != ESP_OK) {
+                ws_unregister(fds[i]);
+            }
+        }
+    }
+}
+#endif /* CONFIG_HTTPD_WS_SUPPORT */
+
+/* ------------------------------------------------------------------ */
 /* Fallback                                                            */
 /* ------------------------------------------------------------------ */
 
 static esp_err_t fallback_get(httpd_req_t *req)
 {
     if (strncmp(req->uri, "/api/", 5) == 0) {
-        return send_error(req, "404 Not Found", "РќРµРёР·РІРµСЃС‚РЅС‹Р№ РјРµС‚РѕРґ API");
+        if (!auth_check(req)) {
+            return ESP_OK;
+        }
+        return send_error(req, "404 Not Found", "Неизвестный метод API");
     }
+    /* Captive-portal probes (and stray favicon requests) are sent to the UI
+     * without an auth challenge: a 401 here could pop the browser's native
+     * Basic dialog, which this design deliberately avoids. */
     httpd_resp_set_status(req, "302 Found");
     httpd_resp_set_hdr(req, "Location", "/");
     return httpd_resp_send(req, NULL, 0);
@@ -979,17 +1944,24 @@ static esp_err_t fallback_get(httpd_req_t *req)
 
 esp_err_t web_ui_start(void)
 {
+    auth_cache_load();
+    build_id_init();
+
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 19;
-    config.max_open_sockets = 5;
+    config.max_uri_handlers = 32; /* headroom: a full table aborts the server */
+    config.max_open_sockets = 6;
     config.stack_size = 8192;
     config.lru_purge_enable = true;
     config.uri_match_fn = httpd_uri_match_wildcard;
     config.recv_wait_timeout = 10;
     config.send_wait_timeout = 10;
+    /* Reuse one TCP connection for html/css/js instead of three handshakes. */
+    config.keep_alive_enable = true;
+    config.keep_alive_idle = 5;
 
     httpd_handle_t server = NULL;
     ESP_RETURN_ON_ERROR(httpd_start(&server, &config), TAG, "httpd_start failed");
+    s_httpd = server;
 
     const httpd_uri_t routes[] = {
         { .uri = "/", .method = HTTP_GET, .handler = index_get },
@@ -1005,9 +1977,24 @@ esp_err_t web_ui_start(void)
         { .uri = "/api/restart", .method = HTTP_POST, .handler = restart_post },
         { .uri = "/api/factory-reset", .method = HTTP_POST, .handler = factory_post },
         { .uri = "/api/radio/restart", .method = HTTP_POST, .handler = radio_restart_post },
+        { .uri = "/api/radio/backup", .method = HTTP_GET, .handler = radio_backup_get },
+        { .uri = "/api/radio/restore", .method = HTTP_POST, .handler = radio_restore_post },
         { .uri = "/api/led", .method = HTTP_POST, .handler = led_post },
         { .uri = "/api/ota", .method = HTTP_POST, .handler = ota_post },
         { .uri = "/api/ota/rollback", .method = HTTP_POST, .handler = ota_rollback_post },
+        { .uri = "/api/auth", .method = HTTP_GET, .handler = auth_get },
+        { .uri = "/api/auth", .method = HTTP_POST, .handler = auth_post },
+        { .uri = "/api/login", .method = HTTP_POST, .handler = login_post },
+        { .uri = "/api/logout", .method = HTTP_POST, .handler = logout_post },
+        { .uri = "/metrics", .method = HTTP_GET, .handler = metrics_get },
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+        { .uri = "/api/ws", .method = HTTP_GET, .handler = ws_handler,
+          .is_websocket = true,
+#ifdef CONFIG_HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT
+          .ws_pre_handshake_cb = ws_pre_handshake_cb,
+#endif
+        },
+#endif
         /* Must stay last: catches captive-portal probes and unknown paths. */
         { .uri = "/*", .method = HTTP_GET, .handler = fallback_get },
     };
@@ -1020,6 +2007,18 @@ esp_err_t web_ui_start(void)
             return err;
         }
     }
+
+#ifdef CONFIG_HTTPD_WS_SUPPORT
+    s_ws_lock = xSemaphoreCreateMutex();
+    if (s_ws_lock != NULL) {
+        for (int i = 0; i < WS_MAX_CLIENTS; i++) {
+            s_ws_fd[i] = -1;
+        }
+        xTaskCreate(ws_push_task, "ws_push", 4096, NULL, 3, NULL);
+    } else {
+        ESP_LOGW(TAG, "websocket disabled: no memory for client list");
+    }
+#endif
 
     ESP_LOGI(TAG, "web UI on http://<device-ip>/ (%u routes)",
              (unsigned)(sizeof(routes) / sizeof(routes[0])));

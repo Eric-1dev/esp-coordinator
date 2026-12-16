@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0b0f14">
 <title>Zigbee Bridge</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0f14'/%3E%3Ccircle cx='10' cy='16' r='3.5' fill='%2334d399'/%3E%3Ccircle cx='22' cy='9' r='2.5' fill='%2334d399'/%3E%3Ccircle cx='22' cy='23' r='2.5' fill='%2334d399'/%3E%3Cpath d='M12.5 15 20 10M12.5 17 20 22' stroke='%2334d399' stroke-width='1.6'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/style.css?v=@V@">
 </head>
 <body>
 
@@ -25,9 +25,13 @@
       <p class="subtitle" id="fw-version">ESP32 · NCP ⇄ TCP</p>
     </div>
   </div>
-  <div class="pill" id="status-pill" data-state="loading" role="status" aria-live="polite">
-    <span class="dot"></span>
-    <span id="status-text">Связь…</span>
+  <div class="topbar-right">
+    <div class="pill" id="status-pill" data-state="loading" role="status" aria-live="polite">
+      <span class="dot"></span>
+      <span id="status-text">Связь…</span>
+    </div>
+    <button class="btn btn-ghost" id="auth-logout-btn" type="button" hidden
+            title="Выйти из веб-интерфейса">Выйти</button>
   </div>
 </header>
 
@@ -36,6 +40,8 @@
   <button class="tab" data-tab="traffic" role="tab" aria-selected="false">Нагрузка</button>
   <button class="tab" data-tab="events" role="tab" aria-selected="false">События</button>
   <button class="tab" data-tab="network" role="tab" aria-selected="false">Настройки сети</button>
+  <button class="tab" data-tab="access" role="tab" aria-selected="false">Авторизация</button>
+  <button class="tab" data-tab="backup" role="tab" aria-selected="false">Резервная копия</button>
   <button class="tab" data-tab="firmware" role="tab" aria-selected="false">Прошивка</button>
 </nav>
 
@@ -51,6 +57,7 @@
           <div><dt>Маска</dt><dd id="wifi-mask" class="mono">—</dd></div>
           <div><dt>Шлюз</dt><dd id="wifi-gw" class="mono">—</dd></div>
           <div><dt>DNS</dt><dd id="wifi-dns" class="mono">—</dd></div>
+          <div><dt>Имя в сети</dt><dd id="mdns-name" class="mono">—</dd></div>
           <div><dt>Сигнал</dt><dd id="wifi-rssi">—</dd></div>
         </dl>
       </article>
@@ -104,7 +111,7 @@
           <select id="strip-effect" aria-label="Эффект подсветки">
             <option value="0">Сплошная</option>
             <option value="1">Радуга</option>
-            <option value="2">Дыхание</option>
+            <option value="2">Вспышки</option>
             <option value="3">Комета</option>
             <option value="4">Искры</option>
           </select>
@@ -239,6 +246,106 @@
     </div>
   </section>
 
+  <!-- ───────────────────────── Авторизация ───────────────────────── -->
+  <section class="panel" id="panel-access">
+    <article class="card">
+      <h2><span class="icon">🔒</span> Авторизация</h2>
+      <p class="hint">
+        Вход в веб-интерфейс по логину и паролю. Пустой логин отключает
+        авторизацию. Настройки применяются сразу, без перезагрузки. Открытая
+        точка доступа настройки (режим provisioning) остаётся без пароля.
+      </p>
+
+      <div class="field">
+        <label for="auth-user">Логин</label>
+        <input id="auth-user" maxlength="32" autocomplete="off" spellcheck="false"
+               placeholder="например, admin">
+      </div>
+
+      <div class="field">
+        <label for="auth-pass">Пароль</label>
+        <div class="input-row">
+          <input id="auth-pass" type="password" maxlength="64" autocomplete="new-password"
+                 spellcheck="false" placeholder="не менять">
+          <button class="btn btn-ghost" id="auth-pass-toggle" type="button">Показать</button>
+        </div>
+        <p class="hint">Оставьте поле пустым, чтобы сохранить текущий пароль.</p>
+      </div>
+
+      <div class="actions">
+        <button class="btn btn-primary" id="auth-save-btn" type="button">Сохранить</button>
+        <button class="btn btn-danger" id="auth-disable-btn" type="button">Выключить авторизацию</button>
+      </div>
+      <p class="hint" id="auth-state-hint"></p>
+      <p class="hint hint-warn">
+        Авторизация работает поверх HTTP: трафик защищён только от случайного
+        доступа в локальной сети, не выставляйте порт 80 в интернет. Для
+        прямого API и прошивки используйте <code>curl -u логин:пароль</code>.
+      </p>
+    </article>
+  </section>
+
+  <!-- ─────────────────────────── Резервная копия ─────────────────────────── -->
+  <section class="panel" id="panel-backup">
+    <article class="card">
+      <h2><span class="icon">⤓</span> Резервная копия Zigbee-сети</h2>
+      <p class="hint">
+        Мост временно отключит Zigbee2MQTT от TCP, прочитает полный образ NVRAM
+        радио (40 КБ) по UART и отдаст его как <code>coordinator_backup.json</code>
+        в формате, совместимом с Zigbee2MQTT. Во время чтения NCP-связь с
+        Zigbee2MQTT будет недоступна, после завершения она восстановится
+        автоматически.
+      </p>
+      <div class="actions">
+        <button class="btn btn-primary" id="backup-download-btn" type="button">Скачать coordinator_backup.json</button>
+      </div>
+      <p class="hint" id="backup-status"></p>
+      <p class="hint hint-warn">
+        В файле хранятся сетевой ключ Zigbee и NVRAM радио в открытом виде, а также
+        потенциально Wi-Fi-данные. Не публикуйте и не передавайте его посторонним.
+      </p>
+    </article>
+
+    <article class="card">
+      <h2><span class="icon">⤒</span> Восстановление из резервной копии</h2>
+      <p class="hint">
+        Загрузите <code>coordinator_backup.json</code> или сырой образ NVRAM
+        (40 КБ, <code>.bin</code>). Мост отключит Zigbee2MQTT, запишет образ в
+        радио и дождётся его перезагрузки. Устройства Zigbee останутся
+        сопряжёнными.
+      </p>
+
+      <label class="dropzone" id="restore-drop" for="restore-file">
+        <input type="file" id="restore-file" accept=".json,.bin,application/json,application/octet-stream" hidden>
+        <span class="dropzone-icon" aria-hidden="true">⬆</span>
+        <span class="dropzone-title">Перетащите файл сюда</span>
+        <span class="dropzone-sub">coordinator_backup.json или raw .bin (40 КБ)</span>
+      </label>
+
+      <div class="file-info" id="restore-file-info" hidden>
+        <div class="file-meta">
+          <div class="file-name mono" id="restore-file-name">—</div>
+          <div class="file-size" id="restore-file-size">—</div>
+        </div>
+        <button class="btn btn-ghost" id="restore-clear-btn" type="button">Убрать</button>
+      </div>
+
+      <div class="progress" id="restore-progress" hidden>
+        <div class="progress-bar" id="restore-progress-bar"></div>
+      </div>
+      <p class="hint" id="restore-progress-text" hidden></p>
+
+      <div class="actions">
+        <button class="btn btn-danger" id="restore-upload-btn" type="button" disabled>Восстановить</button>
+      </div>
+      <p class="hint hint-warn">
+        Восстановление перезаписывает сетевую NVRAM радио. Не отключайте питание
+        во время загрузки и не запускайте операцию одновременно с другими
+        действиями с радио.
+      </p>
+    </article>
+  </section>
+
   <!-- ─────────────────────────── Прошивка ─────────────────────────── -->
   <section class="panel" id="panel-firmware">
     <article class="card">
@@ -302,6 +409,7 @@
   <span>ESP32-WROOM-32 · raw TCP ⇄ UART · Zigbee NCP</span>
 </footer>
 
+<!-- ─────────────────── Оверлей перезагрузки ─────────────────── -->
 <div class="overlay" id="overlay" hidden>
   <div class="spinner" aria-hidden="true"></div>
   <p id="overlay-text">Перезагрузка…</p>
@@ -310,6 +418,6 @@
 
 <div class="toast" id="toast" hidden role="status" aria-live="polite"></div>
 
-<script src="/app.js"></script>
+<script src="/app.js?v=@V@"></script>
 </body>
 </html>

@@ -49,6 +49,11 @@ static uint32_t totals_snapshot(uint32_t *tx, uint32_t *dropped)
     return (uint32_t)atomic_load(&s_rx_total);
 }
 
+void traffic_get_totals(uint32_t *rx, uint32_t *tx, uint32_t *dropped)
+{
+    *rx = totals_snapshot(tx, dropped);
+}
+
 static void sample_cb(void *arg)
 {
     (void)arg;

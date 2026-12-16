@@ -32,6 +32,17 @@ void tcp_bridge_client_info(tcp_client_info_t *out);
 /** Close the current client (if any) so the host reconnects cleanly. */
 void tcp_bridge_disconnect(void);
 
+/**
+ * Enter UART maintenance mode (radio backup/restore): reject new TCP clients,
+ * disconnect the current one and wait briefly for its reader loop to stop.
+ * While active, bytes received from the TCP client are never forwarded to the
+ * radio, so the maintenance session owns the NCP link exclusively.
+ */
+esp_err_t tcp_bridge_maintenance_begin(void);
+
+/** Leave maintenance mode and accept Zigbee2MQTT connections again. */
+void tcp_bridge_maintenance_end(void);
+
 #ifdef __cplusplus
 }
 #endif

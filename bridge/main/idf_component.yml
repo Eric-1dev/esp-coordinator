@@ -1,0 +1,9 @@
+## IDF Component Manager Manifest File
+dependencies:
+  ## mDNS advertisement (zigbee-bridge.local) + _http._tcp service record.
+  ## Caret range: stay on 1.x, pick up patch releases.
+  espressif/mdns: "^1.16"
+
+  ## Required IDF version
+  idf:
+    version: ">=5.0"

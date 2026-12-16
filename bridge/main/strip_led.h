@@ -14,7 +14,7 @@ extern "C" {
 typedef enum {
     STRIP_EFFECT_SOLID = 0,  /* single hue, slow colour wheel */
     STRIP_EFFECT_RAINBOW,    /* hue gradient scrolling around the ring */
-    STRIP_EFFECT_BREATH,     /* smooth breathing glow */
+    STRIP_EFFECT_FLASH,      /* instant random-pixel colour blinks */
     STRIP_EFFECT_CHASE,      /* comet chasing around the ring */
     STRIP_EFFECT_SPARK,      /* random twinkling pixels */
 } strip_effect_t;
@@ -26,7 +26,7 @@ typedef enum {
 
 /** UI scale: slider/API values are 0..100, but the hardware brightness is
  *  value * STRIP_BRIGHT_SCALE_PERCENT / 100. 100 % in the UI therefore means
- *  70 % real output -- 14 LEDs at full white would draw ~0.84 A, which is
+ *  70 % real output -- 13 LEDs at full white would draw ~0.78 A, which is
  *  too much for the shared 5 V / 2 A supply. */
 #define STRIP_BRIGHT_SCALE_PERCENT 70
 

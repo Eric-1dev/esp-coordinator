@@ -19,6 +19,8 @@
 #include "web_ui.h"
 #include "wifi_mgr.h"
 
+#include <mdns.h>
+
 static const char *TAG = "app";
 
 static void status_task(void *arg)
@@ -85,6 +87,18 @@ void app_main(void)
     ESP_ERROR_CHECK(wifi_mgr_start());
 
     ESP_ERROR_CHECK(web_ui_start());
+
+    /* Advertise the device on the LAN: http://zigbee-bridge.local/ (the name
+     * follows CONFIG_BRIDGE_HOSTNAME). Best-effort: a missing mDNS reply only
+     * means opening the UI by IP, as before. */
+    if (mdns_init() == ESP_OK) {
+        mdns_hostname_set(CONFIG_BRIDGE_HOSTNAME);
+        mdns_instance_name_set("Zigbee Bridge");
+        mdns_service_add(NULL, "_http", "_tcp", 80, NULL, 0);
+        ESP_LOGI(TAG, "mDNS: http://%s.local/", CONFIG_BRIDGE_HOSTNAME);
+    } else {
+        ESP_LOGW(TAG, "mDNS init failed");
+    }
 
     /* 24 h traffic history for the web UI: per-minute deltas, esp_timer. */
     esp_err_t stats_err = traffic_stats_init();

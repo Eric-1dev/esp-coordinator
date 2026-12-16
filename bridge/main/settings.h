@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "esp_err.h"
 
@@ -11,6 +12,7 @@ extern "C" {
 #define SETTINGS_SSID_MAX     32
 #define SETTINGS_PASSWORD_MAX 64
 #define SETTINGS_IP_STR_MAX   16
+#define SETTINGS_USER_MAX     32
 
 typedef struct {
     char ssid[SETTINGS_SSID_MAX + 1];
@@ -20,6 +22,9 @@ typedef struct {
     char netmask[SETTINGS_IP_STR_MAX];
     char gateway[SETTINGS_IP_STR_MAX];
     char dns[SETTINGS_IP_STR_MAX];
+    /* Web UI login (HTTP Basic). Empty user = authentication disabled. */
+    char web_user[SETTINGS_USER_MAX + 1];
+    char web_pass[SETTINGS_PASSWORD_MAX + 1];
 } bridge_settings_t;
 
 /** Fill the struct with factory defaults (DHCP, no network selected). */

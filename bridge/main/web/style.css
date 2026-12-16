@@ -122,6 +122,19 @@ h1 {
 .pill[data-state="unconfigured"] .dot,
 .pill[data-state="offline"] .dot { background: var(--danger); box-shadow: 0 0 0 4px var(--danger-dim); }
 
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* The logout button sits next to the status pill: match its size/shape. */
+.topbar .btn {
+  padding: 7px 13px;
+  font-size: 13px;
+  border-radius: 999px;
+}
+
 @keyframes pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.45; }
@@ -134,6 +147,7 @@ h1 {
   margin: 0 auto;
   padding: 0 20px;
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   border-bottom: 1px solid var(--line-soft);
 }

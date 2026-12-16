@@ -55,7 +55,7 @@ menu "Zigbee bridge"
     config BRIDGE_STRIP_LED_COUNT
         int "Number of LEDs in the strip"
         range 1 64
-        default 14
+        default 13
         depends on BRIDGE_STRIP_LED
 
     config BRIDGE_STRIP_LED_BTN_GPIO

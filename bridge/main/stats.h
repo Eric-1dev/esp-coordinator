@@ -34,6 +34,9 @@ void traffic_note_dropped(unsigned n);
  */
 size_t traffic_copy_history(traffic_sample_t *dst, size_t max);
 
+/** Snapshot of the cumulative counters since boot (for /metrics). */
+void traffic_get_totals(uint32_t *rx, uint32_t *tx, uint32_t *dropped);
+
 #ifdef __cplusplus
 }
 #endif

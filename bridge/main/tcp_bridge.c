@@ -22,6 +22,7 @@ static const char *TAG = "tcp";
  * listen backlog until the first one disconnects. */
 static int s_client = -1;
 static SemaphoreHandle_t s_lock;
+static bool s_maintenance;
 
 /* Info about the current client for the status API. */
 static char s_peer[16];
@@ -74,6 +75,47 @@ void tcp_bridge_disconnect(void)
     xSemaphoreGive(s_lock);
 }
 
+esp_err_t tcp_bridge_maintenance_begin(void)
+{
+    if (s_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_maintenance = true;
+    if (s_client >= 0) {
+        shutdown(s_client, SHUT_RDWR);
+    }
+    xSemaphoreGive(s_lock);
+
+    /* Wait for the reader loop to drop the old client. The maintenance flag
+     * already prevents it from forwarding any further RX bytes, so a timeout
+     * only delays cleanup; it cannot interleave traffic with the session. */
+    for (int i = 0; i < 50 && tcp_bridge_connected(); i++) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (tcp_bridge_connected()) {
+        ESP_LOGW(TAG, "old client did not disconnect before maintenance");
+    } else {
+        ESP_LOGI(TAG, "maintenance mode: TCP client paused");
+    }
+    return ESP_OK;
+}
+
+void tcp_bridge_maintenance_end(void)
+{
+    if (s_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const bool was = s_maintenance;
+    s_maintenance = false;
+    xSemaphoreGive(s_lock);
+    if (was) {
+        ESP_LOGI(TAG, "maintenance mode ended: accepting TCP clients");
+    }
+}
+
 int tcp_bridge_send(const void *data, size_t len)
 {
     const uint8_t *p = data;
@@ -81,6 +123,13 @@ int tcp_bridge_send(const void *data, size_t len)
     int rc = -1;
 
     if (s_lock == NULL || xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        return -1;
+    }
+
+    /* Maintenance owns the NCP link: never forward stale radio bytes to an
+     * old/half-closed socket while backup/restore is in progress. */
+    if (s_maintenance) {
+        xSemaphoreGive(s_lock);
         return -1;
     }
 
@@ -163,6 +212,14 @@ static void server_task(void *arg)
             setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &snd_timeout, sizeof(snd_timeout));
 
             xSemaphoreTake(s_lock, portMAX_DELAY);
+            if (s_maintenance) {
+                xSemaphoreGive(s_lock);
+                ESP_LOGI(TAG, "client rejected: maintenance in progress");
+                shutdown(c, SHUT_RDWR);
+                close(c);
+                vTaskDelay(pdMS_TO_TICKS(100));
+                continue;
+            }
             s_client = c;
             snprintf(s_peer, sizeof(s_peer), "%s:%u", inet_ntoa(peer.sin_addr),
                      ntohs(peer.sin_port));
@@ -175,9 +232,19 @@ static void server_task(void *arg)
             for (;;) {
                 int n = recv(c, buf, sizeof(buf), 0);
                 if (n > 0) {
-                    uart_link_write(buf, n);
-                    traffic_note_tx((unsigned)n);
-                    atomic_fetch_add(&s_rx_total, (unsigned)n);
+                    /* Serialize with maintenance mode: once it starts, the
+                     * old reader must not inject a late chunk into UART. */
+                    xSemaphoreTake(s_lock, portMAX_DELAY);
+                    const bool allow = !s_maintenance;
+                    if (allow) {
+                        uart_link_write(buf, n);
+                        traffic_note_tx((unsigned)n);
+                        atomic_fetch_add(&s_rx_total, (unsigned)n);
+                    }
+                    xSemaphoreGive(s_lock);
+                    if (!allow) {
+                        break;
+                    }
                     continue;
                 }
                 if (n < 0) {
