@@ -2770,86 +2770,113 @@ struct zb_ncp::cmd_handle<RESTORE_NETWORK> : immediate_cmd_process<RESTORE_NETWO
 #include "nwk/esp_zigbee_nwk.h"
 #include "esp_zigbee_secur.h"
 
-template <>
-struct zb_ncp::cmd_handle<GET_STRUCTURED_BACKUP> : immediate_cmd_process<GET_STRUCTURED_BACKUP> {
-    static constexpr size_t resp_buffer_size =
-        sizeof(generic_response_t) + backup_structured::MAX_IMAGE_SIZE;
+// ---------------------------------------------------------------------
+// Shared helpers for the structured-backup command family:
+//   GET_STRUCTURED_BACKUP        0x009B (legacy single-shot)
+//   RESTORE_STRUCTURED_BACKUP    0x009C (legacy single-shot)
+//   GET_STRUCTURED_BACKUP_CHUNK  0x009F (firmware extension, chunked)
+//   RESTORE_STRUCTURED_BACKUP_CHUNK 0x00A0 (firmware extension, chunked)
+// ---------------------------------------------------------------------
+namespace structured_backup {
 
-    static size_t process_immediate(const void *inbuffer, size_t inlen,
-                                    uint8_t* outdata, size_t outdata_size) {
-        auto status = reinterpret_cast<generic_response_t*>(outdata);
-        status->category = STATUS_CATEGORY_GENERIC;
-        status->status   = GENERIC_OK;
+static uint8_t* s_restore_buf = nullptr;          // chunked-restore accumulator (0x00A0)
+static uint32_t s_restore_total = 0;
+static uint32_t s_restore_filled = 0;
 
-        uint8_t* image_start = outdata + sizeof(generic_response_t);
-        uint8_t* cursor      = image_start;
+// Builds a full v2 image (layout in backup_structured.h) into buf.
+// Device-table chunks are appended whole; if the next full chunk would not
+// fit, iteration stops and *truncated is set — the image stays a valid TLV
+// sequence, just with fewer device chunks. Returns the image size (0 = the
+// network section did not fit, caller reports failure). Runs under the
+// ZBOSS big lock (all dispatch paths that call this hold it).
+static size_t build_image(uint8_t* buf, size_t buf_size,
+                          size_t* devices_out, bool* truncated_out) {
+    *devices_out = 0;
+    *truncated_out = false;
 
-        // Reserve room for the header — patched up at the end with payload_len.
-        auto hdr = reinterpret_cast<backup_structured::header_t*>(cursor);
-        memcpy(hdr->magic, backup_structured::MAGIC, 4);
-        hdr->version = backup_structured::VERSION;
-        hdr->flags   = 0;
-        cursor += sizeof(backup_structured::header_t);
-        uint8_t* tlv_start = cursor;
+    uint8_t* cursor = buf;
+    auto fits = [&](size_t extra) { return (size_t)(cursor - buf) + extra <= buf_size; };
 
-        // Emits one TLV: tag(1) + len(2 LE) + value(len). Increments cursor.
-        auto emit = [&](uint8_t tag, const void* value, uint16_t len) {
-            *cursor++ = tag;
-            memcpy(cursor, &len, 2);  cursor += 2;
-            memcpy(cursor, value, len); cursor += len;
-        };
+    // Reserve room for the header — patched up at the end with payload_len.
+    if (!fits(sizeof(backup_structured::header_t))) return 0;
+    auto hdr = reinterpret_cast<backup_structured::header_t*>(cursor);
+    memcpy(hdr->magic, backup_structured::MAGIC, 4);
+    hdr->version = backup_structured::VERSION;
+    hdr->flags   = 0;
+    cursor += sizeof(backup_structured::header_t);
+    uint8_t* tlv_start = cursor;
 
-        uint16_t pan = esp_zb_get_pan_id();
-        emit(backup_structured::TAG_PAN_ID, &pan, 2);
+    // Emits one TLV: tag(1) + len(2 LE) + value(len). Increments cursor.
+    auto emit = [&](uint8_t tag, const void* value, uint16_t len) {
+        if (!fits(3 + len)) return false;
+        *cursor++ = tag;
+        memcpy(cursor, &len, 2);  cursor += 2;
+        memcpy(cursor, value, len); cursor += len;
+        return true;
+    };
 
-        esp_zb_ieee_addr_t ext_pan;
-        esp_zb_get_extended_pan_id(ext_pan);
-        emit(backup_structured::TAG_EXT_PAN_ID, ext_pan, 8);
+    uint16_t pan = esp_zb_get_pan_id();
+    if (!emit(backup_structured::TAG_PAN_ID, &pan, 2)) return 0;
 
-        uint8_t chan = esp_zb_get_current_channel();
-        emit(backup_structured::TAG_CHANNEL, &chan, 1);
+    esp_zb_ieee_addr_t ext_pan;
+    esp_zb_get_extended_pan_id(ext_pan);
+    if (!emit(backup_structured::TAG_EXT_PAN_ID, ext_pan, 8)) return 0;
 
-        uint8_t upd = esp_zb_nwk_get_update_id();
-        emit(backup_structured::TAG_NWK_UPDATE_ID, &upd, 1);
+    uint8_t chan = esp_zb_get_current_channel();
+    if (!emit(backup_structured::TAG_CHANNEL, &chan, 1)) return 0;
 
-        esp_zb_ieee_addr_t ieee;
-        esp_zb_get_long_address(ieee);
-        emit(backup_structured::TAG_COORD_IEEE, ieee, 8);
+    uint8_t upd = esp_zb_nwk_get_update_id();
+    if (!emit(backup_structured::TAG_NWK_UPDATE_ID, &upd, 1)) return 0;
 
-        // BACKUP-5 (by design, decided 2026-05-30): the plaintext network key is
-        // exported over the unauthenticated USB link. This is intentional parity
-        // with mainline Z2M, whose coordinator_backup.json (Universal NWK Backup
-        // format) already stores networkKey in cleartext on the host filesystem —
-        // so this exposes nothing the host doesn't already persist. A host-set
-        // "lock" gate was considered and rejected: the shipped Z2M fork calls
-        // backup() automatically (controller start/stop + daily) and sends no
-        // unlock, so a default-locked gate would silently write keyless,
-        // unrestorable backups. The only threat a lock would add cover for is a
-        // passive USB-link sniffer that cannot read the host's data/ dir — too
-        // narrow to justify the regression. Leave exported; revisit only on
-        // concrete demand (then a default-UNLOCKED opt-in lock + a matching
-        // patch_zboss.js change that sends the unlock before backup()).
-        uint8_t nwk_key[16];
-        if (esp_zb_secur_primary_network_key_get(nwk_key) == ESP_OK) {
-            emit(backup_structured::TAG_NWK_KEY, nwk_key, 16);
-        } else {
-            ESP_LOGW(TAG, "GET_STRUCTURED_BACKUP: NWK key not available (not joined?)");
+    esp_zb_ieee_addr_t ieee;
+    esp_zb_get_long_address(ieee);
+    if (!emit(backup_structured::TAG_COORD_IEEE, ieee, 8)) return 0;
+
+    // BACKUP-5 (by design, decided 2026-05-30): the plaintext network key is
+    // exported over the unauthenticated USB link. This is intentional parity
+    // with mainline Z2M, whose coordinator_backup.json (Universal NWK Backup
+    // format) already stores networkKey in cleartext on the host filesystem —
+    // so this exposes nothing the host doesn't already persist. A host-set
+    // "lock" gate was considered and rejected: the shipped Z2M fork calls
+    // backup() automatically (controller start/stop + daily) and sends no
+    // unlock, so a default-locked gate would silently write keyless,
+    // unrestorable backups. The only threat a lock would add cover for is a
+    // passive USB-link sniffer that cannot read the host's data/ dir — too
+    // narrow to justify the regression. Leave exported; revisit only on
+    // concrete demand (then a default-UNLOCKED opt-in lock + a matching
+    // patch_zboss.js change that sends the unlock before backup()).
+    uint8_t nwk_key[16];
+    if (esp_zb_secur_primary_network_key_get(nwk_key) == ESP_OK) {
+        if (!emit(backup_structured::TAG_NWK_KEY, nwk_key, 16)) return 0;
+    } else {
+        ESP_LOGW(TAG, "structured backup: NWK key not available (not joined?)");
+    }
+
+    uint32_t fc = esp_zb_nwk_get_frame_counter();
+    if (!emit(backup_structured::TAG_NWK_FRAME_COUNTER, &fc, 4)) return 0;
+
+    // Device table: emit as a sequence of TAG_DEVICE_TABLE_CHUNK TLVs
+    // (v2 format, see backup_structured.h). Each chunk carries up to
+    // MAX_DEVICES_PER_CHUNK records; the host concatenates chunks in
+    // arrival order. Length is patched once the record count is known.
+    esp_zb_nwk_info_iterator_t iter = ESP_ZB_NWK_INFO_ITERATOR_INIT;
+    esp_zb_nwk_neighbor_info_t nbr;
+    size_t dev_count = 0;
+    bool more = true;
+    while (more) {
+        // Whole chunk (or at least an empty TLV header) must fit.
+        if (!fits(3 + backup_structured::MAX_DEVICES_PER_CHUNK *
+                        sizeof(backup_structured::device_record_t))) {
+            *truncated_out = true;
+            break;
         }
-
-        uint32_t fc = esp_zb_nwk_get_frame_counter();
-        emit(backup_structured::TAG_NWK_FRAME_COUNTER, &fc, 4);
-
-        // Device table: open a TLV with placeholder len, iterate neighbors,
-        // patch the length once the count is known.
-        uint8_t* dev_tlv = cursor;
-        *cursor++ = backup_structured::TAG_DEVICE_TABLE;
-        uint8_t* dev_len_field = cursor;
+        *cursor++ = backup_structured::TAG_DEVICE_TABLE_CHUNK;
+        uint8_t* chunk_len_field = cursor;
         cursor += 2;
 
-        esp_zb_nwk_info_iterator_t iter = ESP_ZB_NWK_INFO_ITERATOR_INIT;
-        esp_zb_nwk_neighbor_info_t nbr;
-        size_t dev_count = 0;
-        while (dev_count < backup_structured::MAX_DEVICES &&
+        size_t chunk_count = 0;
+        while (chunk_count < backup_structured::MAX_DEVICES_PER_CHUNK &&
+               dev_count < backup_structured::MAX_DEVICES &&
                esp_zb_nwk_get_next_neighbor(&iter, &nbr) == ESP_OK) {
             auto rec = reinterpret_cast<backup_structured::device_record_t*>(cursor);
             memcpy(rec->ieee, nbr.ieee_addr, 8);
@@ -2862,26 +2889,159 @@ struct zb_ncp::cmd_handle<GET_STRUCTURED_BACKUP> : immediate_cmd_process<GET_STR
             rec->reserved        = 0;
             cursor += sizeof(backup_structured::device_record_t);
             ++dev_count;
+            ++chunk_count;
         }
-        uint16_t dev_len = dev_count * sizeof(backup_structured::device_record_t);
-        memcpy(dev_len_field, &dev_len, 2);
-        (void)dev_tlv;
+        uint16_t chunk_len = chunk_count * sizeof(backup_structured::device_record_t);
+        memcpy(chunk_len_field, &chunk_len, 2);
+        // Stop when the chunk came up short: the table is exhausted
+        // (or MAX_DEVICES reached). An empty network emits a single
+        // zero-length chunk — keeps v1's "device table present" signal.
+        more = (chunk_count == backup_structured::MAX_DEVICES_PER_CHUNK);
+    }
+    if (dev_count >= backup_structured::MAX_DEVICES) {
+        // Neighbor iteration hit the export cap — mark truncated so the
+        // host knows the image is not the complete table.
+        *truncated_out = true;
+    }
 
-        hdr->payload_len = cursor - tlv_start;
-        ESP_LOGI(TAG, "GET_STRUCTURED_BACKUP: %u devices, image %u bytes",
-                 (unsigned)dev_count, (unsigned)(cursor - image_start));
+    hdr->payload_len = cursor - tlv_start;
+    *devices_out = dev_count;
+    return cursor - buf;
+}
 
-        return cursor - outdata;
+// Shared commit tail of RESTORE_STRUCTURED_BACKUP (0x009C) and
+// RESTORE_STRUCTURED_BACKUP_CHUNK (0x00A0): stores the validated image to
+// NVS under "restore_pend"/"tlv", erases the ZBOSS storage partition so the
+// stack does not pre-load the old network on next boot, and schedules a
+// reboot. The actual application of settings happens in
+// zb_ncp::apply_pending_restore() right after ZB_INIT in init_int(), where
+// the esp_zb_set_* / esp_zb_secur_* APIs are in their legal "not yet
+// joined" state. Returns the generic status to reply with.
+static ncp_generic_status_t commit_and_reboot(const void* image, size_t len) {
+    nvs_handle_t nh;
+    esp_err_t err = nvs_open("restore_pend", NVS_READWRITE, &nh);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "structured restore: nvs_open failed: %s",
+                 esp_err_to_name(err));
+        return GENERIC_OPERATION_FAILED;
+    }
+    err = nvs_set_blob(nh, "tlv", image, len);
+    if (err == ESP_OK) err = nvs_commit(nh);
+    nvs_close(nh);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "structured restore: nvs_set_blob/commit failed: %s",
+                 esp_err_to_name(err));
+        return GENERIC_OPERATION_FAILED;
+    }
+
+    // Wipe the ZBOSS storage so the stack does a fresh init on next boot
+    // — the apply_pending_restore() hook will then plant the saved
+    // settings before the stack persists them via its normal save path.
+    const auto zb_part = backup_zb_partition();
+    if (zb_part) {
+        esp_err_t ze = esp_partition_erase_range(zb_part, 0, zb_part->size);
+        if (ze != ESP_OK) {
+            // M1: don't reboot into apply_pending_restore() on a failed wipe
+            // — the stack would re-persist over a stale zb_storage. Report
+            // failure; the host can retry the whole RESTORE_STRUCTURED.
+            ESP_LOGE(TAG, "structured restore: zb erase failed: %s",
+                     esp_err_to_name(ze));
+            return GENERIC_OPERATION_FAILED;
+        }
+    } else {
+        ESP_LOGW(TAG, "structured restore: zb_storage partition missing");
+    }
+
+    ESP_LOGI(TAG, "structured restore: %u-byte image stored, rebooting in 1s",
+             (unsigned)len);
+    xTaskCreate([](void*){ vTaskDelay(pdMS_TO_TICKS(1000)); esp_restart(); },
+                "rb_struct", 2048, NULL, 5, NULL);
+    return GENERIC_OK;
+}
+
+// Validates a full image (magic / version range / payload_len vs len).
+// Returns GENERIC_OK when the header is acceptable.
+static ncp_generic_status_t validate_header(const void* image, size_t len) {
+    if (len < sizeof(backup_structured::header_t)) {
+        ESP_LOGE(TAG, "structured restore: short image %u", (unsigned)len);
+        return GENERIC_INVALID_PARAMETER;
+    }
+    backup_structured::header_t hdr;
+    memcpy(&hdr, image, sizeof(hdr));  // unaligned-safe
+    if (memcmp(hdr.magic, backup_structured::MAGIC, 4) != 0) {
+        ESP_LOGE(TAG, "structured restore: bad magic");
+        return GENERIC_INVALID_PARAMETER;
+    }
+    if (hdr.version < backup_structured::MIN_VERSION ||
+        hdr.version > backup_structured::VERSION) {
+        // v1 and v2 are accepted: they differ only in the device-table
+        // encoding, which is informational and never applied (see
+        // backup_structured.h). Unknown future versions are rejected.
+        ESP_LOGE(TAG, "structured restore: version %u, expected %u..%u",
+                 hdr.version, backup_structured::MIN_VERSION,
+                 backup_structured::VERSION);
+        return GENERIC_INVALID_PARAMETER;
+    }
+    if ((size_t)sizeof(hdr) + hdr.payload_len > len) {
+        ESP_LOGE(TAG, "structured restore: declared %u + hdr > image %u",
+                 hdr.payload_len, (unsigned)len);
+        return GENERIC_INVALID_PARAMETER;
+    }
+    return GENERIC_OK;
+}
+
+} // namespace structured_backup
+
+template <>
+struct zb_ncp::cmd_handle<GET_STRUCTURED_BACKUP> : immediate_cmd_process<GET_STRUCTURED_BACKUP> {
+    // Legacy single-shot wire shape (compatible with v1 hosts): status(2) +
+    // whole image in one frame. The image is capped to what fits the TX
+    // frame budget — networks whose image exceeds MAX_LEGACY_IMAGE_SIZE get
+    // trailing device-table chunks dropped (flags bit0 marks truncation)
+    // and must use GET_STRUCTURED_BACKUP_CHUNK (0x009F) for the full table.
+    static constexpr size_t resp_buffer_size =
+        sizeof(generic_response_t) + backup_structured::MAX_LEGACY_IMAGE_SIZE;
+
+    static size_t process_immediate(const void *inbuffer, size_t inlen,
+                                    uint8_t* outdata, size_t outdata_size) {
+        (void)inbuffer; (void)inlen;
+        auto status = reinterpret_cast<generic_response_t*>(outdata);
+        status->category = STATUS_CATEGORY_GENERIC;
+        status->status   = GENERIC_OK;
+
+        uint8_t* image_start = outdata + sizeof(generic_response_t);
+        size_t dev_count = 0;
+        bool truncated = false;
+        size_t image_len = structured_backup::build_image(
+            image_start, backup_structured::MAX_LEGACY_IMAGE_SIZE,
+            &dev_count, &truncated);
+        if (image_len == 0) {
+            ESP_LOGE(TAG, "GET_STRUCTURED_BACKUP: image did not fit");
+            status->status = GENERIC_OPERATION_FAILED;
+            return sizeof(generic_response_t);
+        }
+        if (truncated) {
+            // Patch the truncation flag into the emitted header copy.
+            auto hdr = reinterpret_cast<backup_structured::header_t*>(image_start);
+            hdr->flags |= backup_structured::FLAG_DEVICE_TABLE_TRUNCATED;
+            ESP_LOGW(TAG, "GET_STRUCTURED_BACKUP: image %u > single-frame budget, "
+                     "device table truncated — host should use 0x009F",
+                     (unsigned)image_len);
+        }
+        ESP_LOGI(TAG, "GET_STRUCTURED_BACKUP: %u devices, image %u bytes%s",
+                 (unsigned)dev_count, (unsigned)image_len,
+                 truncated ? " (TRUNCATED)" : "");
+
+        return sizeof(generic_response_t) + image_len;
     }
 };
 
 
-// RESTORE writes the validated TLV image to NVS under "restore_pend"/"tlv",
-// erases the ZBOSS storage partition so the stack does not pre-load the old
-// network on next boot, and schedules a reboot. The actual application of
-// settings happens in zb_ncp::apply_pending_restore() right after ZB_INIT in
-// init_int(), where the esp_zb_set_* / esp_zb_secur_* APIs are in their
-// legal "not yet joined" state.
+// RESTORE_STRUCTURED_BACKUP (0x009C) — legacy single-shot: the whole image
+// arrives in one frame (RX budget ~1012 bytes of payload — enough for v1
+// images and small v2 ones). The shared commit tail lives in
+// structured_backup::commit_and_reboot(); chunked restore for full-size v2
+// images is RESTORE_STRUCTURED_BACKUP_CHUNK (0x00A0).
 template <>
 struct zb_ncp::cmd_handle<RESTORE_STRUCTURED_BACKUP> : immediate_cmd_process<RESTORE_STRUCTURED_BACKUP> {
     static constexpr size_t resp_buffer_size = sizeof(generic_response_t);
@@ -2895,68 +3055,208 @@ struct zb_ncp::cmd_handle<RESTORE_STRUCTURED_BACKUP> : immediate_cmd_process<RES
 
     static size_t process_immediate(const void *inbuffer, size_t inlen,
                                     uint8_t* outdata, size_t outdata_size) {
-        if (inlen < sizeof(backup_structured::header_t)) {
-            ESP_LOGE(TAG, "RESTORE_STRUCTURED_BACKUP: short frame %u", (unsigned)inlen);
+        (void)outdata_size;
+        auto s = structured_backup::validate_header(inbuffer, inlen);
+        if (s != GENERIC_OK) {
+            return reply(outdata, s);
+        }
+        s = structured_backup::commit_and_reboot(inbuffer, inlen);
+        return reply(outdata, s);
+    }
+};
+
+// GET_STRUCTURED_BACKUP_CHUNK (0x009F) — firmware extension, wire layout in
+// backup_structured.h: REQ offset u32 LE; RSP status(2) + total u32 LE +
+// chunk_len u32 LE + data[chunk_len] (128-byte slices, mirroring the
+// raw-NVRAM 0x0099 shape). The full image is built once per session
+// (offset==0) into a cached snapshot, so all slices come from one
+// consistent view of the neighbor table.
+static uint8_t* s_struct_snapshot = nullptr;
+static size_t   s_struct_snapshot_len = 0;
+static size_t   s_struct_snapshot_cap = 0;
+
+template <>
+struct zb_ncp::cmd_handle<GET_STRUCTURED_BACKUP_CHUNK> : immediate_cmd_process<GET_STRUCTURED_BACKUP_CHUNK> {
+    static constexpr size_t resp_buffer_size = sizeof(generic_response_t) + 8 + 128;
+
+    static size_t process_immediate(const void *inbuffer, size_t inlen,
+                                    uint8_t* outdata, size_t outdata_size) {
+        (void)outdata_size;
+        uint32_t offset = 0;
+        if (inlen >= 4) {
+            memcpy(&offset, inbuffer, 4);  // unaligned-safe
+        }
+
+        auto status = reinterpret_cast<generic_response_t*>(outdata);
+        status->category = STATUS_CATEGORY_GENERIC;
+        status->status   = GENERIC_OK;
+        uint8_t* payload = outdata + sizeof(generic_response_t);
+
+        if (offset == 0) {
+            // Session start: (re)build the whole image.
+            if (s_struct_snapshot_cap != backup_structured::MAX_IMAGE_SIZE) {
+                free(s_struct_snapshot);
+                s_struct_snapshot = static_cast<uint8_t*>(
+                    malloc(backup_structured::MAX_IMAGE_SIZE));
+                s_struct_snapshot_cap = s_struct_snapshot ?
+                    backup_structured::MAX_IMAGE_SIZE : 0;
+            }
+            size_t dev_count = 0;
+            bool truncated = false;
+            size_t len = 0;
+            if (s_struct_snapshot) {
+                len = structured_backup::build_image(
+                    s_struct_snapshot, s_struct_snapshot_cap,
+                    &dev_count, &truncated);
+                if (len > 0 && truncated) {
+                    auto hdr = reinterpret_cast<backup_structured::header_t*>(
+                        s_struct_snapshot);
+                    hdr->flags |= backup_structured::FLAG_DEVICE_TABLE_TRUNCATED;
+                }
+            }
+            if (!s_struct_snapshot || len == 0) {
+                free(s_struct_snapshot);
+                s_struct_snapshot = nullptr;
+                s_struct_snapshot_cap = 0;
+                s_struct_snapshot_len = 0;
+                ESP_LOGE(TAG, "GET_STRUCTURED_BACKUP_CHUNK: build failed");
+                status->status = GENERIC_OPERATION_FAILED;
+                const uint32_t zero = 0;
+                memcpy(payload,     &zero, 4);
+                memcpy(payload + 4, &zero, 4);
+                return sizeof(generic_response_t) + 8;
+            }
+            s_struct_snapshot_len = len;
+            ESP_LOGI(TAG, "GET_STRUCTURED_BACKUP_CHUNK: session start, %u devices, image %u bytes",
+                     (unsigned)dev_count, (unsigned)len);
+        }
+
+        if (!s_struct_snapshot || offset > s_struct_snapshot_len) {
+            ESP_LOGE(TAG, "GET_STRUCTURED_BACKUP_CHUNK: bad offset %lu (len %u)",
+                     (unsigned long)offset, (unsigned)s_struct_snapshot_len);
+            status->status = GENERIC_INVALID_PARAMETER;
+            const uint32_t zero = 0;
+            memcpy(payload,     &zero, 4);
+            memcpy(payload + 4, &zero, 4);
+            return sizeof(generic_response_t) + 8;
+        }
+
+        uint32_t total = s_struct_snapshot_len;
+        uint32_t len = 128;
+        if (offset >= total) {
+            len = 0;
+        } else if (offset + len > total) {
+            len = total - offset;
+        }
+
+        memcpy(payload,     &total, 4);
+        memcpy(payload + 4, &len,   4);
+        if (len > 0) {
+            memcpy(payload + 8, s_struct_snapshot + offset, len);
+        }
+        return sizeof(generic_response_t) + 8 + len;
+    }
+};
+
+// RESTORE_STRUCTURED_BACKUP_CHUNK (0x00A0) — firmware extension: chunked
+// counterpart of 0x009C for full-size v2 images. REQ: offset u32 LE +
+// total u32 LE + data[<=1004]; chunks MUST arrive sequentially
+// (offset == bytes accumulated so far). When the accumulated size reaches
+// total, the image is validated and committed exactly like the single-shot
+// restore (NVS store + zb_storage erase + delayed reboot).
+template <>
+struct zb_ncp::cmd_handle<RESTORE_STRUCTURED_BACKUP_CHUNK> : immediate_cmd_process<RESTORE_STRUCTURED_BACKUP_CHUNK> {
+    static constexpr size_t resp_buffer_size = sizeof(generic_response_t);
+
+    static size_t reply(uint8_t* outdata, ncp_generic_status_t s) {
+        auto r = reinterpret_cast<generic_response_t*>(outdata);
+        r->category = STATUS_CATEGORY_GENERIC;
+        r->status   = s;
+        return sizeof(generic_response_t);
+    }
+
+    static void reset_accumulator() {
+        free(structured_backup::s_restore_buf);
+        structured_backup::s_restore_buf = nullptr;
+        structured_backup::s_restore_total = 0;
+        structured_backup::s_restore_filled = 0;
+    }
+
+    static size_t process_immediate(const void *inbuffer, size_t inlen,
+                                    uint8_t* outdata, size_t outdata_size) {
+        (void)outdata_size;
+        if (inlen < 8) {
+            ESP_LOGE(TAG, "RESTORE_STRUCTURED_BACKUP_CHUNK: short frame %u", (unsigned)inlen);
             return reply(outdata, GENERIC_INVALID_PARAMETER);
         }
         auto in = static_cast<const uint8_t*>(inbuffer);
-        backup_structured::header_t hdr;
-        memcpy(&hdr, in, sizeof(hdr));  // unaligned-safe
-        if (memcmp(hdr.magic, backup_structured::MAGIC, 4) != 0) {
-            ESP_LOGE(TAG, "RESTORE_STRUCTURED_BACKUP: bad magic");
-            return reply(outdata, GENERIC_INVALID_PARAMETER);
-        }
-        if (hdr.version != backup_structured::VERSION) {
-            ESP_LOGE(TAG, "RESTORE_STRUCTURED_BACKUP: version %u, expected %u",
-                     hdr.version, backup_structured::VERSION);
-            return reply(outdata, GENERIC_INVALID_PARAMETER);
-        }
-        if ((size_t)sizeof(hdr) + hdr.payload_len > inlen) {
-            ESP_LOGE(TAG, "RESTORE_STRUCTURED_BACKUP: declared %u + hdr > inlen %u",
-                     hdr.payload_len, (unsigned)inlen);
-            return reply(outdata, GENERIC_INVALID_PARAMETER);
-        }
+        uint32_t offset, total;
+        memcpy(&offset, in,     4);  // unaligned-safe
+        memcpy(&total,  in + 4, 4);
+        const uint8_t* data = in + 8;
+        size_t dlen = inlen - 8;
 
-        nvs_handle_t nh;
-        esp_err_t err = nvs_open("restore_pend", NVS_READWRITE, &nh);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "RESTORE_STRUCTURED_BACKUP: nvs_open failed: %s",
-                     esp_err_to_name(err));
-            return reply(outdata, GENERIC_OPERATION_FAILED);
+        if (total == 0 || total > backup_structured::MAX_IMAGE_SIZE) {
+            ESP_LOGE(TAG, "RESTORE_STRUCTURED_BACKUP_CHUNK: bad total %lu",
+                     (unsigned long)total);
+            reset_accumulator();
+            return reply(outdata, GENERIC_INVALID_PARAMETER);
         }
-        err = nvs_set_blob(nh, "tlv", inbuffer, inlen);
-        if (err == ESP_OK) err = nvs_commit(nh);
-        nvs_close(nh);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "RESTORE_STRUCTURED_BACKUP: nvs_set_blob/commit failed: %s",
-                     esp_err_to_name(err));
-            return reply(outdata, GENERIC_OPERATION_FAILED);
+        // Sequential-chunk contract: every chunk must extend the accumulator
+        // contiguously. A gap/overlap would silently corrupt the image.
+        if (offset != structured_backup::s_restore_filled &&
+            !(offset == 0 && structured_backup::s_restore_filled == 0)) {
+            ESP_LOGE(TAG, "RESTORE_STRUCTURED_BACKUP_CHUNK: offset %lu, expected %lu",
+                     (unsigned long)offset,
+                     (unsigned long)structured_backup::s_restore_filled);
+            reset_accumulator();
+            return reply(outdata, GENERIC_INVALID_PARAMETER);
         }
-
-        // Wipe the ZBOSS storage so the stack does a fresh init on next boot
-        // — the apply_pending_restore() hook will then plant the saved
-        // settings before the stack persists them via its normal save path.
-        const auto zb_part = backup_zb_partition();
-        if (zb_part) {
-            esp_err_t ze = esp_partition_erase_range(zb_part, 0, zb_part->size);
-            if (ze != ESP_OK) {
-                // M1: don't reboot into apply_pending_restore() on a failed wipe
-                // — the stack would re-persist over a stale zb_storage. Report
-                // failure; the host can retry the whole RESTORE_STRUCTURED.
-                ESP_LOGE(TAG, "RESTORE_STRUCTURED_BACKUP: zb erase failed: %s",
-                         esp_err_to_name(ze));
+        if (offset + dlen > total) {
+            ESP_LOGE(TAG, "RESTORE_STRUCTURED_BACKUP_CHUNK: chunk overruns total");
+            reset_accumulator();
+            return reply(outdata, GENERIC_INVALID_PARAMETER);
+        }
+        if (offset == 0) {
+            // New session: (re)size the accumulator.
+            if (structured_backup::s_restore_total != total) {
+                free(structured_backup::s_restore_buf);
+                structured_backup::s_restore_buf = static_cast<uint8_t*>(malloc(total));
+                structured_backup::s_restore_total = structured_backup::s_restore_buf ? total : 0;
+            }
+            structured_backup::s_restore_filled = 0;
+            if (!structured_backup::s_restore_buf) {
+                ESP_LOGE(TAG, "RESTORE_STRUCTURED_BACKUP_CHUNK: malloc(%lu) failed",
+                         (unsigned long)total);
                 return reply(outdata, GENERIC_OPERATION_FAILED);
             }
-        } else {
-            ESP_LOGW(TAG, "RESTORE_STRUCTURED_BACKUP: zb_storage partition missing");
+        }
+        if (structured_backup::s_restore_buf == nullptr) {
+            // Continuation without a session start (e.g. after a reset).
+            ESP_LOGE(TAG, "RESTORE_STRUCTURED_BACKUP_CHUNK: no session");
+            return reply(outdata, GENERIC_INVALID_PARAMETER);
         }
 
-        ESP_LOGI(TAG, "RESTORE_STRUCTURED_BACKUP: %u-byte image stored, rebooting in 1s",
-                 (unsigned)inlen);
-        xTaskCreate([](void*){ vTaskDelay(pdMS_TO_TICKS(1000)); esp_restart(); },
-                    "rb_struct", 2048, NULL, 5, NULL);
+        memcpy(structured_backup::s_restore_buf + offset, data, dlen);
+        structured_backup::s_restore_filled = offset + dlen;
 
-        return reply(outdata, GENERIC_OK);
+        if (structured_backup::s_restore_filled < total) {
+            return reply(outdata, GENERIC_OK);
+        }
+
+        // Image complete — validate, then commit exactly like 0x009C.
+        auto s = structured_backup::validate_header(
+            structured_backup::s_restore_buf, total);
+        if (s != GENERIC_OK) {
+            reset_accumulator();
+            return reply(outdata, s);
+        }
+        ESP_LOGI(TAG, "RESTORE_STRUCTURED_BACKUP_CHUNK: %lu-byte image complete",
+                 (unsigned long)total);
+        s = structured_backup::commit_and_reboot(
+            structured_backup::s_restore_buf, total);
+        reset_accumulator();
+        return reply(outdata, s);
     }
 };
 
@@ -3732,6 +4032,62 @@ struct zb_ncp::cmd_handle<NWK_ENABLE_AUTO_PAN_ID_CONFLICT_RESOLUTION> : immediat
 		ESP_LOGI(TAG, "auto PAN ID conflict resolution: %s", enable ? "enable" : "disable");
 		zb_enable_auto_pan_id_conflict_resolution(enable ? ZB_TRUE : ZB_FALSE);
 		status = GENERIC_OK;
+	}
+};
+
+// ---------------------------------------------------------------------
+// START_CONCENTRATOR_MODE (0x042d) / STOP_CONCENTRATOR_MODE (0x042e) —
+// spec §3.5.5.39/§3.5.5.40. Roadmap item 7: makes the coordinator a
+// many-to-one route concentrator (Network Address=device's own short addr),
+// which lets battery-powered end devices find routes to it on demand
+// (they sleep through route discovery, so a permanently-maintained
+// many-to-one route to the coordinator is what "just works" routing
+// requires). ZBOSS implements this natively via the NIB concentrator
+// fields; esp-zigbee-lib exposes esp_zb_nwk_start/stop_concentrator_mode().
+//
+// The stock ZBOSS NCP spec marks the wire parameters as a fixed set; the
+// ZBOSS API only exposes (radius, discovery_time), so the wire format
+// here mirrors exactly that (documented deviation, no current host sends
+// these commands — zigpy-zboss and the herdsman zboss adapter both leave
+// them undefined):
+//   REQ payload:  radius: uint8          (hop count; 0 = stack default)
+//                 disc_time: uint32 LE  (seconds BETWEEN periodic route
+//                                        discoveries; 0 = app-driven only)
+//   RSP payload:  generic category+status.
+// STOP takes no payload. API: zb_start/stop_concentrator_mode() (void — no
+// failure path, coordinator role only).
+//
+// ⚠ Требует проверки на железе: many-to-one route discovery на сети с
+// sleepy end devices; расход route-table записей при постоянной работе.
+struct S_START_CONCENTRATOR_MODE_arg_t {
+    uint8_t  radius;
+    uint32_t discovery_time;
+} __attribute__((packed)) __attribute__ ((aligned(1)));
+static_assert(sizeof(S_START_CONCENTRATOR_MODE_arg_t) == 5);
+
+template <>
+struct zb_ncp::cmd_handle<START_CONCENTRATOR_MODE> : immediate_cmd_process<START_CONCENTRATOR_MODE>,
+		general_status_arg<START_CONCENTRATOR_MODE, S_START_CONCENTRATOR_MODE_arg_t> {
+	static void process_status_arg(ncp_generic_status_t& status, const S_START_CONCENTRATOR_MODE_arg_t& arg) {
+		ESP_LOGI(TAG, "concentrator mode: start radius=%u disc_time=%lu s",
+		         arg.radius, (unsigned long)arg.discovery_time);
+		// void return — no failure path; takes effect for the coordinator role.
+		zb_start_concentrator_mode(arg.radius, arg.discovery_time);
+		status = GENERIC_OK;
+	}
+};
+
+template <>
+struct zb_ncp::cmd_handle<STOP_CONCENTRATOR_MODE> : immediate_cmd_process<STOP_CONCENTRATOR_MODE> {
+	static constexpr size_t resp_buffer_size = 2;
+	static size_t process_immediate(const void *inbuffer, size_t inlen,
+	                                uint8_t* outdata, size_t outdata_size) {
+		(void)inbuffer; (void)inlen; (void)outdata_size;
+		ESP_LOGI(TAG, "concentrator mode: stop");
+		zb_stop_concentrator_mode();
+		outdata[0] = STATUS_CATEGORY_GENERIC;
+		outdata[1] = GENERIC_OK;
+		return 2;
 	}
 };
 

@@ -54,17 +54,47 @@ HTTP-авторизация, WebSocket-статус, mDNS + `/metrics` (см.
 
 ### Средние по трудозатратам
 
-6. **Chunked device table в structured backup.** Сейчас «not implemented in
-   v1.2.0»; при ~200 узлах дамп может не влезть в TLV, `TAG_DEVICE_TABLE`
-   при restore игнорируется. ⚠ Расширение формата: менять синхронно
-   `main/backup_structured.h` + `radio/html/zboss_backup.js` + Z2M-форк.
-7. **Concentrator mode (0x042d/0x042e).** Координатор как концентратор для
-   battery-енддевайсов; ZBOSS поддерживает, команды закомментированы.
+6. ~~**Chunked device table в structured backup.**~~ ✅ Реализовано
+   (2026-12-17), формат v2: таблица устройств — последовательность TLV
+   `TAG_DEVICE_TABLE_CHUNK` `0x11` (до 32 записей по 16 байт на чанк, чанки
+   склеиваются хостом по порядку прихода), лимит поднят 64→256 записей.
+   Так как single-frame бюджет протокола ~2 КБ TX / ~1 КБ RX, full-size
+   образы (~200 узлов ≈ 4.2 КБ) ходят по новым firmware-extension командам
+   `GET_STRUCTURED_BACKUP_CHUNK` `0x009F` / `RESTORE_STRUCTURED_BACKUP_CHUNK`
+   `0x00A0` (зеркала чанкового 0x0099/0x009A: offset u32 → total u32 +
+   chunk_len u32 + data; restore накапливает в RAM и коммитит как 0x009C).
+   Легаси 0x009B/0x009C не изменились (Z2M-форк не сломан): single-shot GET
+   при переполнении бюджета обрезает хвостовые device-чанки и ставит
+   `flags` bit0 (`FLAG_DEVICE_TABLE_TRUNCATED`). RESTORE/apply принимает
+   v1+v2. `radio/html/zboss_backup.js` ходит по 0x009F с fallback на 0x009B.
+   Синхронизированы `main/backup_structured.h` + `radio/html/zboss_backup.js`;
+   Z2M-форк менять не потребовалось (structured-TLV там не парсится —
+   backup() ходит по сырому NVRAM). ⚠ Проверить на железе: GET по 0x009F на
+   сети ~200 узлов, чанковый restore 0x00A0, флаг truncation на legacy-пути.
+7. ~~**Concentrator mode (0x042d/0x042e).**~~ ✅ Реализовано (2026-12-17):
+   immediate-команды поверх `zb_start_concentrator_mode(radius, disc_time)` /
+   `zb_stop_concentrator_mode()`. Payload START = radius u8 (0 = дефолт
+   стека) + disc_time u32 LE (секунды между периодическими route discovery,
+   0 = только app-driven); STOP — без payload. Wire-формат — зеркало
+   ZBOSS API (отклонение от спеки задокументировано в `commands_impl.h`):
+   ни zigpy-zboss, ни herdsman-адаптер команд не определяют, так что хост
+   должен реализовать их сам. ⚠ Требует проверки на железе: many-to-one
+   route discovery на сети с sleepy end devices, расход route-table.
 8. **Green Power proxy.** `zb_zcl_green_power_cluster_handler` есть как
    заглушка, `ZB_ENABLE_ZGP` включён, NCP-команд нет. Нишево, но фича
    уникальная.
-9. **`PARENT_LOST_IND` / rejoin-уведомления (0x0420).** Полезно для
-   диагностики «отвалившихся» роутеров.
+9. ~~**`PARENT_LOST_IND` / rejoin-уведомления (0x0420).**~~ ✅ Реализовано
+   (2026-12-17): каждый `ZB_NLME_STATUS_INDICATION` (parent link failure,
+   source-route failure, table full, …) форвардится хосту как indication
+   `PARENT_LOST_IND` `0x0420`, payload = nwk u16 LE + nlme_status u8 (коды —
+   ZigBee NWK command status). Оба хоста безопасно игнорируют неизвестные
+   indication (herdsman отдаёт пустой payload, zigpy-zboss дропает кадр
+   целиком — проверено по `api.py frame_received`). Определения
+   `NWK_REJOINED_IND`/`NWK_REJOIN_FAILED_IND` (0x0409/0x040a) в
+   `commands_list.h` остались включёнными без эмиттера — ZBOSS-сигнала под
+   них в esp-zigbee-lib нет; когда понадобится, добавлять по образцу
+   permit-join/PARENT_LOST форвардов. ⚠ Проверить на железе: реальный
+   NLME-статус при отвале роутера.
 
 ### Известные ограничения (не баги, но стоит помнить)
 

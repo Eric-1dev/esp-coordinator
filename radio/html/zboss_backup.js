@@ -285,7 +285,10 @@ class ZbossSerial {
 //    Tags: 0x01 pan_id(u16 LE), 0x02 ext_pan_id(8B), 0x03 channel(u8),
 //          0x04 nwk_update_id(u8), 0x05 coordinator_ieee(8B), 0x06 nwk_key(16B),
 //          0x07 nwk_key_seq(u8), 0x08 frame_counter(u32 LE),
-//          0x10 device_table (N x 16B = ieee[8] short[2 LE] flags[1] reserved[5]).
+//          0x10 device_table (v1: N x 16B = ieee[8] short[2 LE] flags[1] reserved[5]),
+//          0x11 device_table_chunk (v2: same record layout, up to 32 records per
+//          chunk; chunks arrive in order and are concatenated).
+//    Version: 1 (single device-table TLV) or 2 (chunked device table).
 //  - GET_NETWORK_BACKUP (0x0099) response payload (after cmdHdr):
 //        category(1) status(1) total_size(u32 LE) chunk_length(u32 LE) data[chunk_length]
 // ---------------------------------------------------------------------------
@@ -310,15 +313,20 @@ function base642buf(s) {
     return buf;
 }
 
-function parseStructuredTLVs(payload) {
-    if (payload[1] !== 0) throw new Error("GET_STRUCTURED_BACKUP failed (status=" + payload[1] + ")");
-    const dv = new DataView(payload.buffer, payload.byteOffset);
-    const magic = dv.getUint32(2, true);
+function parseStructuredTLVs(image) {
+    // `image` = raw ZBSB image bytes (v1 single-shot 0x009B responses must
+    // first have their 2-byte status prefix stripped — see
+    // fetchStructuredImage below). Layout: magic(4) version(1) flags(1)
+    // payload_len(2 LE) tlvs[payload_len].
+    const dv = new DataView(image.buffer, image.byteOffset);
+    const magic = dv.getUint32(0, true);
     if (magic !== 0x4253425A) throw new Error("Bad magic in structured backup (0x" + magic.toString(16) + ")");
-    const version = payload[6];
-    if (version !== 1) throw new Error("Unsupported structured-backup format version: " + version);
-    const payload_len = dv.getUint16(8, true);
-    const tlvs = payload.slice(10, 10 + payload_len);
+    const version = image[4];
+    // v1: single 0x10 device-table TLV. v2: ordered 0x11 chunks (see
+    // backup_structured.h in the firmware). Both parse identically here.
+    if (version !== 1 && version !== 2) throw new Error("Unsupported structured-backup format version: " + version);
+    const payload_len = dv.getUint16(6, true);
+    const tlvs = image.slice(8, 8 + payload_len);
 
     const result = { devices: [] };
     let p = 0;
@@ -337,7 +345,8 @@ function parseStructuredTLVs(payload) {
             case 0x06: result.network_key = val; break;
             case 0x07: result.network_key_seq = val[0]; break;
             case 0x08: result.frame_counter = new DataView(val.buffer, val.byteOffset, val.byteLength).getUint32(0, true); break;
-            case 0x10: {
+            case 0x10:   // v1 device table (legacy, single TLV)
+            case 0x11: { // v2 device-table chunk — concatenated in order
                 for (let i = 0; i + 16 <= val.length; i += 16) {
                     const short = val[i+8] | (val[i+9] << 8);
                     result.devices.push({
@@ -351,6 +360,47 @@ function parseStructuredTLVs(payload) {
         }
     }
     return result;
+}
+
+// Pulls the full structured-backup image from the NCP. Prefers the chunked
+// firmware-extension GET_STRUCTURED_BACKUP_CHUNK (0x009F, 128-byte slices,
+// total size from the first response); falls back to the legacy single-shot
+// GET_STRUCTURED_BACKUP (0x009B) when 0x009F is not implemented (older
+// firmware) — the legacy path strips the 2-byte status prefix and is capped
+// at ~2030 bytes by the firmware (large device tables are truncated there,
+// flags bit0). Returns { image, truncated }.
+async function fetchStructuredImage(zboss, logger) {
+    try {
+        const parts = [];
+        let offset = 0, total = 0, truncated = false;
+        do {
+            const payload = new Uint8Array(4);
+            new DataView(payload.buffer).setUint32(0, offset, true);
+            const r = await zboss.sendCommand(0x009F /* GET_STRUCTURED_BACKUP_CHUNK */, payload);
+            if (r[1] !== 0) throw new Error("GET_STRUCTURED_BACKUP_CHUNK failed at offset " + offset);
+            const dv = new DataView(r.buffer, r.byteOffset);
+            total = dv.getUint32(2, true);
+            const chunkLen = dv.getUint32(6, true);
+            if (total === 0) throw new Error("structured backup unavailable");
+            if (chunkLen > 0) {
+                parts.push(r.slice(10, 10 + chunkLen));
+                offset += chunkLen;
+            } else {
+                break;
+            }
+        } while (offset < total);
+        const image = new Uint8Array(total);
+        let ptr = 0;
+        for (const p of parts) { image.set(p, ptr); ptr += p.length; }
+        truncated = (image[5] & 0x01) !== 0; // FLAG_DEVICE_TABLE_TRUNCATED
+        return { image, truncated, legacy: false };
+    } catch (e) {
+        logger("Chunked structured backup unavailable (" + e + "), trying legacy single-shot…");
+        const r = await zboss.sendCommand(155 /* GET_STRUCTURED_BACKUP */, new Uint8Array(0));
+        if (r[1] !== 0) throw new Error("GET_STRUCTURED_BACKUP failed (status=" + r[1] + ")");
+        const image = r.slice(2);
+        return { image, truncated: (image[5] & 0x01) !== 0, legacy: true };
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -604,10 +654,11 @@ async function _identifyOnPortSingle(port, logger) {
 
         // Structured backup — gives device count + live frame counter.
         try {
-            const r9 = await zboss.sendCommand(0x009B /* GET_STRUCTURED_BACKUP */, new Uint8Array(0));
-            const s = parseStructuredTLVs(r9);
-            setField('info-devices', `${s.devices.length} paired`);
-            setField('info-fc', s.frame_counter != null ? String(s.frame_counter) : '—');
+            const s = await fetchStructuredImage(zboss, logger);
+            if (s.truncated) logger("Warning: device table was truncated (use a newer firmware for the full table).");
+            const info = parseStructuredTLVs(s.image);
+            setField('info-devices', `${info.devices.length} paired`);
+            setField('info-fc', info.frame_counter != null ? String(info.frame_counter) : '—');
         } catch (e) {
             logger("GET_STRUCTURED_BACKUP failed: " + e);
         }
@@ -748,12 +799,14 @@ async function doBackup() {
 
         // Step 1: structured backup (TLV with PAN/ExtPAN/key/frame-counter/devices).
         // Non-fatal on failure — raw NVRAM below is the authoritative restore source.
-        logger("Requesting structured identity (0x009B)…");
+        // Chunked (0x009F) with legacy single-shot (0x009B) fallback.
+        logger("Requesting structured identity…");
         let structured = null;
         try {
-            const r = await zboss.sendCommand(155 /* GET_STRUCTURED_BACKUP */, new Uint8Array(0));
-            structured = parseStructuredTLVs(r);
-            logger(`  pan=0x${(structured.pan_id || 0).toString(16)} ch=${structured.channel} key=${structured.network_key ? 'yes' : 'no'} fc=${structured.frame_counter} devs=${structured.devices.length}`);
+            const s = await fetchStructuredImage(zboss, logger);
+            if (s.truncated) logger("  warning: device table truncated (firmware capped the image)");
+            structured = parseStructuredTLVs(s.image);
+            logger(`  pan=0x${(structured.pan_id || 0).toString(16)} ch=${structured.channel} key=${structured.network_key ? 'yes' : 'no'} fc=${structured.frame_counter} devs=${structured.devices.length}` + (s.legacy ? ' (legacy single-shot)' : ''));
         } catch (e) {
             logger("  structured-identity unavailable (" + e + "), backup will be raw-only");
         }

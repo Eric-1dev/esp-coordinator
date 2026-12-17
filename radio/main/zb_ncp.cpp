@@ -84,8 +84,11 @@ static void apply_pending_restore() {
     backup_structured::header_t hdr;
     memcpy(&hdr, buf, sizeof(hdr));
     if (memcmp(hdr.magic, backup_structured::MAGIC, 4) != 0 ||
-        hdr.version != backup_structured::VERSION ||
+        hdr.version < backup_structured::MIN_VERSION ||
+        hdr.version > backup_structured::VERSION ||
         sizeof(hdr) + hdr.payload_len > blob_size) {
+        // v1 and v2 both accepted (device-table encoding differs, and device
+        // tables are skipped here anyway — see backup_structured.h).
         ESP_LOGE(TAG, "apply_pending_restore: invalid header (magic/version/len)");
         free(buf);
         return;
@@ -180,8 +183,11 @@ static void apply_pending_restore() {
                 ESP_LOGI(TAG, "  Frame counter = %lu", (unsigned long)fc);
             } break;
             case backup_structured::TAG_DEVICE_TABLE:
+            case backup_structured::TAG_DEVICE_TABLE_CHUNK:
                 // Informational only — ZBOSS rebuilds the neighbor table from
-                // Device_annce / NWK Status as devices rejoin.
+                // Device_annce / NWK Status as devices rejoin. v1 packs the
+                // whole table into one 0x10 TLV, v2 splits it into ordered
+                // 0x11 chunks; both are skipped identically.
                 break;
             default:
                 ESP_LOGW(TAG, "  unknown TLV tag 0x%02x len %u (skipped)", tag, len);
@@ -923,6 +929,18 @@ extern "C" void zboss_signal_handler(zb_uint8_t param)
         if (parameters->nlme_status.status == ZB_NWK_COMMAND_STATUS_UNKNOWN_COMMAND) {
             ESP_LOGE(TAG,"unknown command: %04x",int(parameters->nlme_status.unknown_command_id));
         }
+        // Roadmap item 9: форвард NLME-STATUS хосту как PARENT_LOST_IND
+        // (0x0420) — диагностика «отвалившихся» роутеров/соседей (parent link
+        // failure, source-route failure, table full и т.д.). Payload =
+        // nwk(2 LE) + nlme_status(1); код статуса — ZigBee NWK command status
+        // (0x09 = parent link failure, полный список в utils::get_nlme_status_str).
+        // Оба хоста безопасно игнорируют неизвестные indication-команды
+        // (herdsman возвращает пустой payload, zigpy-zboss дропает кадр целиком),
+        // так что форвард включён всегда.
+        uint8_t pl_ind[3];
+        memcpy(pl_ind, &parameters->nlme_status.network_addr, 2);
+        pl_ind[2] = parameters->nlme_status.status;
+        zb_ncp::indication(PARENT_LOST_IND, pl_ind, sizeof(pl_ind));
         break;
     }
     

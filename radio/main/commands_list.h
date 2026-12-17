@@ -120,10 +120,15 @@ COMMAND(NWK_START_WITHOUT_FORMATION,            0x041d)
     // 0x009D GET_BUILD_INFO / 0x009E GET_DIAGNOSTICS: stack-free (work in
     // boot-guard safe mode too) and deliberately placed next to the other
     // 0x009x custom backup commands, far away from the spec-assigned ranges.
+    // 0x009F/0x00A0: chunked structured backup transfer (see
+    // backup_structured.h) — the single-shot 0x009B/0x009C wire shape stays
+    // untouched for host compatibility.
     COMMAND(GET_BUILD_INFO,                         0x009D)
     COMMAND(GET_DIAGNOSTICS,                        0x009E)
+    COMMAND(GET_STRUCTURED_BACKUP_CHUNK,            0x009F)
+    COMMAND(RESTORE_STRUCTURED_BACKUP_CHUNK,        0x00A0)
     // NWK_NLME_ROUTER_START = 0x041e,
-    // PARENT_LOST_IND = 0x0420,
+    COMMAND(PARENT_LOST_IND,                        0x0420)
     // PIM_START_TURBO_POLL_PACKETS = 0x0424,
     // PIM_START_TURBO_POLL_CONTINUOUS = 0x0425,
     // PIM_TURBO_POLL_CONTINUOUS_LEAVE = 0x0426,
@@ -133,8 +138,8 @@ COMMAND(NWK_START_WITHOUT_FORMATION,            0x041d)
     // PIM_GET_LONG_POLL_INTERVAL = 0x042a,
     // PIM_GET_IN_FAST_POLL_FLAG = 0x042b,
     // SET_KEEPALIVE_MOVE = 0x042c,
-    // START_CONCENTRATOR_MODE = 0x042d,
-    // STOP_CONCENTRATOR_MODE = 0x042e,
+    COMMAND(START_CONCENTRATOR_MODE,                0x042d)
+    COMMAND(STOP_CONCENTRATOR_MODE,                 0x042e)
     COMMAND(NWK_ENABLE_PAN_ID_CONFLICT_RESOLUTION,  0x042f)
     COMMAND(NWK_ENABLE_AUTO_PAN_ID_CONFLICT_RESOLUTION, 0x0430)
     // PIM_TURBO_POLL_CANCEL_PACKET = 0x0431,
