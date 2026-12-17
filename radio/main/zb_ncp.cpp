@@ -936,8 +936,12 @@ extern "C" void zboss_signal_handler(zb_uint8_t param)
             } else {
                 ESP_LOGW(TAG, "Network(0x%04hx) closed, devices joining not allowed.", zb_get_pan_id());
             }
-            //ncp_header.id = ESP_NCP_NETWORK_PERMIT_JOINING;
-            //esp_ncp_noti_input(&ncp_header, parameters, sizeof(uint8_t));
+            // Permit-join indication хосту (roadmap: radio/дешёвые #1).
+            // Payload = duration u8: 0 = окно закрыто (таймаут), >0 = открыто.
+            // Текущий host (zh/commands.ts) не объявляет indication для
+            // NWK_PERMIT_JOINING → getFrameDesc вернёт [] и байт будет
+            // проигнорирован; патченный host сможет отследить закрытие окна.
+            zb_ncp::indication(NWK_PERMIT_JOINING, parameters, 1);
         }
         break;
 
