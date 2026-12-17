@@ -3160,3 +3160,578 @@ struct zb_ncp::cmd_handle<GET_DIAGNOSTICS> : immediate_cmd_process<GET_DIAGNOSTI
 	}
 };
 
+// =====================================================================
+// ZDO_GET_STATS (0x0213) — MAC/ZDO statistics snapshot, ZBOSS NCP spec
+// v1.5 §3.5.3.18 (roadmap item 2, docs/roadmap.md).
+//
+// Request:  u8 cleanup — non-zero = clear the ZDO counters after snapshot.
+// Response body (after the common category+status pair, all LE), exactly
+// the layout zigbee-herdsman's zboss adapter parses (commands.ts
+// ZDO_GET_STATS):
+//   u32 mac_rx_bcast, mac_tx_bcast, mac_rx_ucast, mac_tx_ucast_total_zcl
+//   u16 mac_tx_ucast_failures_zcl, mac_tx_ucast_retries_zcl,
+//       mac_tx_ucast_total, mac_tx_ucast_failures, mac_tx_ucast_retries,
+//       phy_to_mac_que_lim_reached, mac_validate_drop_cnt, phy_cca_fail_count
+//   u8  period_of_time, u8 last_msg_lqi, i8 last_msg_rssi
+//   u16 x20 ZDO counters in zdo_diagnostics_info_t field order
+//   u8  status (mirrors the common status; spec: "can be safely skipped")
+//
+// Implementation notes:
+// - zdo_diagnostics_get_stats(cb, len) is an internal ZBOSS API without a
+//   public prototype (global symbol verified 2026-12-17 in
+//   libzboss_stack.ed.a for esp32h2 at the pinned espressif__esp-zboss-lib
+//   version). len is echoed into the internal buffer; the stats collector
+//   clears the 40-byte ZDO counter block AFTER copying it iff len == 144
+//   (verified by disassembly of zdo_diagnostics_get_mac_stats_cb). The
+//   public wrapper zb_zcl_diagnostics_sync_counters() hardcodes 143 and
+//   would silently ignore the host's cleanup flag, hence the direct call.
+// - The snapshot callback runs on the ZBOSS task (zb_schedule_callback)
+//   and receives a buffer whose payload is zb_mac_diagnostic_info_t
+//   (59 B) + zdo_diagnostics_info_t (40 B) + u8 status = 100 B. It copies
+//   the data into a static snapshot, frees the buffer and answers — all
+//   on the ZBOSS task. single_cmd_delayed keeps at most one request
+//   in-flight and the app task never touches the snapshot, so no extra
+//   locking.
+// - cleanup clears only the ZDO counters (as the spec says and as the
+//   library does); the MAC period counters (mac_tx_ucast_total/… and the
+//   non-spec PTA tail of zb_mac_diagnostic_info_t) are not reset.
+// =====================================================================
+extern "C" zb_ret_t zdo_diagnostics_get_stats(zb_callback_t cb, zb_uint16_t len);
+
+template <>
+struct zb_ncp::cmd_handle<ZDO_GET_STATS> : delayed_cmd_process<ZDO_GET_STATS, single_cmd_delayed> {
+	static constexpr const char* name = "ZDO_GET_STATS";
+	static_assert(sizeof(zb_mac_diagnostic_info_t) == 59,
+	              "MAC diagnostics snapshot layout changed");
+	static_assert(sizeof(zdo_diagnostics_info_t) == 40,
+	              "ZDO diagnostics wire layout must match zdo_diagnostics_info_t");
+
+	// Wire body after the common category+status pair. The ZDO part is the
+	// zdo_diagnostics_info_t struct verbatim (field order == wire order).
+	struct stats_body_t {
+		uint32_t mac_rx_bcast;
+		uint32_t mac_tx_bcast;
+		uint32_t mac_rx_ucast;
+		uint32_t mac_tx_ucast_total_zcl;
+		uint16_t mac_tx_ucast_failures_zcl;
+		uint16_t mac_tx_ucast_retries_zcl;
+		uint16_t mac_tx_ucast_total;
+		uint16_t mac_tx_ucast_failures;
+		uint16_t mac_tx_ucast_retries;
+		uint16_t phy_to_mac_que_lim_reached;
+		uint16_t mac_validate_drop_cnt;
+		uint16_t phy_cca_fail_count;
+		uint8_t  period_of_time;
+		uint8_t  last_msg_lqi;
+		int8_t   last_msg_rssi;
+		uint16_t zdo[20];
+		uint8_t  status;
+	} __attribute__((packed)) __attribute__((aligned(1)));
+	static_assert(sizeof(stats_body_t) == 76);
+
+	static constexpr size_t resp_buffer_size = sizeof(generic_response_t) + sizeof(stats_body_t);
+
+	struct snapshot_t {
+		zb_mac_diagnostic_info_t mac;
+		zdo_diagnostics_info_t   zdo;
+		uint8_t                  status;
+	};
+	// ZBOSS-task-only (stats_cb → response → finish_delayed, same task).
+	static snapshot_t& snap() {
+		static snapshot_t s{};
+		return s;
+	}
+
+	static void stats_cb(zb_uint8_t bufid) {
+		// Payload laid out by zdo_diagnostics_get_mac_stats_cb:
+		// [0..58] mac, [59..98] zdo, [99] status (offsets derived from the
+		// typed structs above, not hardcoded).
+		auto payload = static_cast<const uint8_t*>(zb_buf_begin(bufid));
+		auto& s = snap();
+		if (payload) {
+			memcpy(&s.mac, payload, sizeof(s.mac));
+			memcpy(&s.zdo, payload + sizeof(s.mac), sizeof(s.zdo));
+			s.status = payload[sizeof(s.mac) + sizeof(s.zdo)];
+		} else {
+			memset(&s, 0, sizeof(s));
+			s.status = 1; // any non-zero: internal snapshot failed
+		}
+		zb_buf_free(bufid);
+		// Free the ZBOSS buffer before the response send: finish_delayed runs
+		// synchronously from here and send_cmd_data can block on transport
+		// backpressure — don't pin a pool buffer across that.
+		response(s.status == 0 ? 0 : GENERIC_ERROR);
+	}
+
+	static int start_delayed(const void* cmddata, uint16_t cmdlen) {
+		if (cmdlen < 1) {
+			return GENERIC_INVALID_PARAMETER;
+		}
+		uint8_t cleanup = *static_cast<const uint8_t*>(cmddata);
+		// 143 = snapshot only, 144 = snapshot + clear ZDO counters after the
+		// copy (the length byte is what the internal collector compares
+		// against 144 — see the block comment above).
+		zb_ret_t ret = zdo_diagnostics_get_stats(&stats_cb, cleanup ? 144 : 143);
+		if (ret != RET_OK) {
+			// Only realistic cause: the internal single-slot busy flag from a
+			// previous never-completed request (our own command is already
+			// kept single-flight by single_cmd_delayed).
+			ESP_LOGW(TAG, "%s: stack busy (%d)", name, int(ret));
+			return GENERIC_BUSY;
+		}
+		return 0;
+	}
+
+	static uint16_t finish_delayed(int status, uint8_t* outdata, uint16_t outlen) {
+		(void)outlen;
+		*outdata++ = STATUS_CATEGORY_GENERIC;
+		*outdata++ = static_cast<uint8_t>(status);
+		auto& body = *reinterpret_cast<stats_body_t*>(outdata);
+		auto& s = snap();
+		if (status == 0) {
+			body.mac_rx_bcast            = s.mac.mac_rx_bcast;
+			body.mac_tx_bcast            = s.mac.mac_tx_bcast;
+			body.mac_rx_ucast            = s.mac.mac_rx_ucast;
+			body.mac_tx_ucast_total_zcl  = s.mac.mac_tx_ucast_total_zcl;
+			body.mac_tx_ucast_failures_zcl = s.mac.mac_tx_ucast_failures_zcl;
+			body.mac_tx_ucast_retries_zcl  = s.mac.mac_tx_ucast_retries_zcl;
+			body.mac_tx_ucast_total      = s.mac.mac_tx_ucast_total;
+			body.mac_tx_ucast_failures   = s.mac.mac_tx_ucast_failures;
+			body.mac_tx_ucast_retries    = s.mac.mac_tx_ucast_retries;
+			body.phy_to_mac_que_lim_reached = s.mac.phy_to_mac_que_lim_reached;
+			body.mac_validate_drop_cnt   = s.mac.mac_validate_drop_cnt;
+			body.phy_cca_fail_count      = s.mac.phy_cca_fail_count;
+			body.period_of_time          = s.mac.period_of_time;
+			body.last_msg_lqi            = s.mac.last_msg_lqi;
+			body.last_msg_rssi           = s.mac.last_msg_rssi;
+			memcpy(body.zdo, &s.zdo, sizeof(body.zdo));
+		} else {
+			// body stays zeroed; the status bytes carry the failure.
+		}
+		body.status = static_cast<uint8_t>(status);
+		return 2 + sizeof(stats_body_t);
+	}
+};
+SINGLE_CMD_DELAYED_DECL(ZDO_GET_STATS)
+
+// =====================================================================
+// Security API commands (ZBOSS NCP spec v1.5 §3.5.6) + PAN ID conflict
+// resolution switches (§3.5.5.37/38) — roadmap items 3–5
+// (docs/roadmap.md).
+//
+// Install codes (roadmap item 3):
+// - The install-code policy stays DISABLED (zb_set_installcode_policy(0) /
+//   zb_tc_set_use_installcode(0) in zb_ncp.cpp): these commands only manage
+//   the IC table via the stock ZBOSS API, nothing is auto-enabled.
+// - SECUR_SET_LOCAL_IC (0x0501) / SECUR_GET_LOCAL_IC (0x050d): the local IC
+//   is only meaningful for joining devices (ZR/ZED, spec §3.5.6.1 note); on
+//   the always-ZC firmware both are answered GENERIC_NOT_IMPLEMENTED after
+//   the payload-length validation, matching the spec's "meaningful for ZC"
+//   caveat for the remote-IC calls. SECUR_TCLK indications (0x050e/0x050f)
+//   are not sent — the stack gives no source signal for them here.
+// - IC wire format (spec): IC bytes only, no length prefix — 8/10/14/18
+//   bytes for types 0..3, CRC included.
+// - SECUR_ADD_IC uses the synchronous zb_secur_ic_add(); its callback fires
+//   on the caller's context (verified by disassembly: both the bad-CRC
+//   RET_CONVERSION_ERROR path and the NVRAM-write path tail-call the cb),
+//   so the delayed response goes out directly from the callback.
+// - SECUR_DEL_IC / GET_IC_LIST / GET_IC_BY_IDX / REMOVE_ALL_IC use the
+//   buffer-based *_req APIs (zb_buf_get_out + ZB_BUF_GET_PARAM); their
+//   response callbacks run on the ZBOSS task via zb_schedule_callback, the
+//   response data is snapshotted and the ZBOSS buffer freed before the
+//   (possibly blocking) host send — same pattern as ZDO_GET_STATS above.
+// - GET_IC_LIST: the library page format (verified by disassembly of
+//   zb_secur_ic_get_list_req) is fixed 28-byte zb_secur_ic_entry_t records
+//   (2 per call) with the 4-byte zb_secur_ic_get_list_resp_t header in the
+//   buf tail. We translate that into the spec's variable-length entry
+//   layout {ieee, type, IC[len(type)]}, trimming the 18-byte stored IC to
+//   the type's length. Pages above 2 entries require the host to iterate
+//   with start_index (spec supports it).
+// - Library statuses: the *_req response structs carry the low byte of the
+//   generic-category zb_ret_t (ERROR_CODE(GENERIC, n) = -n), which is
+//   numerically identical to the NCP GENERIC_* code (e.g. RET_NOT_FOUND -28
+//   → GENERIC_NOT_FOUND 28) — mapped verbatim.
+//
+// Requires bench verification on hardware (adding/deleting ICs, list
+// paging, key switch, PAN ID conflict resolution switches).
+// =====================================================================
+
+namespace { // IC helpers (file-local)
+
+// IC wire length (CRC included) per ZB_IC_TYPE_*, spec §3.5.6.1.
+static constexpr uint8_t ic_wire_len_by_type[4] = {8, 10, 14, 18};
+
+static inline bool ic_len_valid(size_t len) {
+	return len == 8 || len == 10 || len == 14 || len == 18;
+}
+
+static inline uint8_t ic_type_by_len(size_t len) {
+	return len == 8 ? ZB_IC_TYPE_48
+	     : len == 10 ? ZB_IC_TYPE_64
+	     : len == 14 ? ZB_IC_TYPE_96
+	                 : ZB_IC_TYPE_128;
+}
+
+// zb_ret_t (generic category) → NCP generic status.
+static inline ncp_generic_status_t ic_status_from_ret(zb_ret_t ret) {
+	if (ret == RET_OK) {
+		return GENERIC_OK;
+	}
+	if (ret < 0 && ERROR_GET_CATEGORY(ret) == ERROR_CATEGORY_GENERIC) {
+		return static_cast<ncp_generic_status_t>(ERROR_GET_CODE(ret));
+	}
+	return GENERIC_ERROR;
+}
+
+// u8 status from the *_req response structs (low byte of a generic-category
+// zb_ret_t, see the block comment) → NCP generic status.
+static inline ncp_generic_status_t ic_status_from_u8(uint8_t st) {
+	return st == 0 ? GENERIC_OK
+	     : st <= GENERIC_OBSOLETE ? static_cast<ncp_generic_status_t>(st)
+	                              : GENERIC_ERROR;
+}
+
+} // anonymous namespace
+
+// ---------------------------------------------------------------------
+// SECUR_SET_LOCAL_IC (0x0501) — spec §3.5.6.1. Meaningful for ZR/ZED only;
+// on this ZC firmware: length-validated GENERIC_NOT_IMPLEMENTED.
+template <>
+struct zb_ncp::cmd_handle<SECUR_SET_LOCAL_IC> : immediate_cmd_process<SECUR_SET_LOCAL_IC> {
+	static constexpr size_t resp_buffer_size = 2;
+	static size_t process_immediate(const void* inbuffer, size_t inlen, uint8_t* outdata, size_t outdata_size) {
+		(void)inbuffer; (void)outdata_size;
+		outdata[0] = STATUS_CATEGORY_GENERIC;
+		outdata[1] = ic_len_valid(inlen) ? GENERIC_NOT_IMPLEMENTED : GENERIC_INVALID_PARAMETER;
+		return 2;
+	}
+};
+
+// ---------------------------------------------------------------------
+// SECUR_ADD_IC (0x0502) — spec §3.5.6.2. ieee(8) + IC(8/10/14/18).
+template <>
+struct zb_ncp::cmd_handle<SECUR_ADD_IC> : delayed_cmd_process<SECUR_ADD_IC, single_cmd_delayed> {
+	static constexpr const char* name = "SECUR_ADD_IC";
+	static constexpr size_t resp_buffer_size = 2;
+
+	struct req_t {
+		zb_ieee_addr_t ieee;
+		uint8_t type;
+		uint8_t ic[18];
+	};
+	// Written by start_delayed (app task), read by add_cb — which runs
+	// synchronously inside zb_secur_ic_add on the same task, so no locking.
+	static req_t& req() {
+		static req_t s{};
+		return s;
+	}
+
+	static void add_cb(zb_ret_t status) {
+		response(ic_status_from_ret(status));
+	}
+
+	static int start_delayed(const void* cmddata, uint16_t cmdlen) {
+		// ieee(8) + IC(8/10/14/18) → total 16/18/22/26.
+		if (!ic_len_valid(cmdlen - 8)) {
+			return GENERIC_INVALID_PARAMETER;
+		}
+		auto& r = req();
+		memcpy(r.ieee, cmddata, sizeof(r.ieee));
+		r.type = ic_type_by_len(cmdlen - 8);
+		memcpy(r.ic, static_cast<const uint8_t*>(cmddata) + 8, cmdlen - 8);
+		// Synchronous callback (see the block comment) — the response is
+		// sent from add_cb before this returns.
+		zb_secur_ic_add(r.ieee, r.type, r.ic, &add_cb);
+		return 0;
+	}
+
+	static uint16_t finish_delayed(int status, uint8_t* outdata, uint16_t outlen) {
+		(void)outlen;
+		outdata[0] = STATUS_CATEGORY_GENERIC;
+		outdata[1] = static_cast<uint8_t>(status);
+		return 2;
+	}
+};
+SINGLE_CMD_DELAYED_DECL(SECUR_ADD_IC)
+
+// ---------------------------------------------------------------------
+// SECUR_DEL_IC (0x0503) — spec §3.5.6.3. ieee(8).
+template <>
+struct zb_ncp::cmd_handle<SECUR_DEL_IC> : delayed_cmd_process<SECUR_DEL_IC, single_cmd_delayed> {
+	static constexpr const char* name = "SECUR_DEL_IC";
+	static constexpr size_t resp_buffer_size = 2;
+
+	static void remove_cb(zb_uint8_t bufid) {
+		auto* resp = ZB_BUF_GET_PARAM(bufid, zb_secur_ic_remove_resp_t);
+		uint8_t st = resp->status;
+		zb_buf_free(bufid);
+		response(ic_status_from_u8(st));
+	}
+
+	static int start_delayed(const void* cmddata, uint16_t cmdlen) {
+		if (cmdlen < sizeof(zb_ieee_addr_t)) {
+			return GENERIC_INVALID_PARAMETER;
+		}
+		zb_bufid_t buf = zb_buf_get_out();
+		if (!buf) {
+			return GENERIC_NO_RESOURCES;
+		}
+		auto* req = ZB_BUF_GET_PARAM(buf, zb_secur_ic_remove_req_t);
+		memcpy(req->device_address, cmddata, sizeof(req->device_address));
+		req->response_cb = &remove_cb;
+		zb_secur_ic_remove_req(buf);
+		return 0;
+	}
+
+	static uint16_t finish_delayed(int status, uint8_t* outdata, uint16_t outlen) {
+		(void)outlen;
+		outdata[0] = STATUS_CATEGORY_GENERIC;
+		outdata[1] = static_cast<uint8_t>(status);
+		return 2;
+	}
+};
+SINGLE_CMD_DELAYED_DECL(SECUR_DEL_IC)
+
+// ---------------------------------------------------------------------
+// SECUR_GET_LOCAL_IC (0x050d) — spec §3.5.6.4. No local IC on this ZC
+// firmware: GENERIC_NOT_IMPLEMENTED.
+template <>
+struct zb_ncp::cmd_handle<SECUR_GET_LOCAL_IC> : immediate_cmd_process<SECUR_GET_LOCAL_IC> {
+	static constexpr size_t resp_buffer_size = 2;
+	static size_t process_immediate(const void* inbuffer, size_t inlen, uint8_t* outdata, size_t outdata_size) {
+		(void)inbuffer; (void)inlen; (void)outdata_size;
+		outdata[0] = STATUS_CATEGORY_GENERIC;
+		outdata[1] = GENERIC_NOT_IMPLEMENTED;
+		return 2;
+	}
+};
+
+// ---------------------------------------------------------------------
+// SECUR_GET_IC_LIST (0x0518) — spec §3.5.6.8. start_index u8; response:
+// size u8, start_index u8, count u8, entries {ieee8, type u8, IC[len]}.
+// The library page holds at most 2 fixed 28-byte entries per call
+// (56-byte response area — see the block comment); larger tables need
+// the host to iterate with start_index.
+template <>
+struct zb_ncp::cmd_handle<SECUR_GET_IC_LIST> : delayed_cmd_process<SECUR_GET_IC_LIST, single_cmd_delayed> {
+	static constexpr const char* name = "SECUR_GET_IC_LIST";
+	// 2 status bytes + header(3) + 2 entries × (8 + 1 + 18).
+	static constexpr size_t resp_buffer_size = 2 + 3 + 2 * sizeof(zb_secur_ic_entry_t);
+	static_assert(resp_buffer_size == 61, "IC list response size");
+
+	struct snapshot_t {
+		uint8_t status;
+		uint8_t total;
+		uint8_t start_index;
+		uint8_t count;
+		zb_secur_ic_entry_t entries[2];
+	};
+	// ZBOSS-task-only (list_cb → response → finish_delayed, same task).
+	static snapshot_t& snap() {
+		static snapshot_t s{};
+		return s;
+	}
+
+	static void list_cb(zb_uint8_t bufid) {
+		auto& s = snap();
+		auto* hdr = ZB_BUF_GET_PARAM(bufid, zb_secur_ic_get_list_resp_t);
+		s.status = hdr->status;
+		s.total = hdr->ic_table_entries;
+		s.start_index = hdr->start_index;
+		s.count = hdr->ic_table_list_count > 2 ? 2 : hdr->ic_table_list_count;
+		auto* entries = static_cast<const zb_secur_ic_entry_t*>(zb_buf_begin(bufid));
+		if (s.count) {
+			memcpy(s.entries, entries, s.count * sizeof(s.entries[0]));
+		}
+		zb_buf_free(bufid);
+		response(s.status == 0 ? GENERIC_OK : ic_status_from_u8(s.status));
+	}
+
+	static int start_delayed(const void* cmddata, uint16_t cmdlen) {
+		if (cmdlen < 1) {
+			return GENERIC_INVALID_PARAMETER;
+		}
+		zb_bufid_t buf = zb_buf_get_out();
+		if (!buf) {
+			return GENERIC_NO_RESOURCES;
+		}
+		auto* req = ZB_BUF_GET_PARAM(buf, zb_secur_ic_get_list_req_t);
+		req->start_index = *static_cast<const uint8_t*>(cmddata);
+		req->response_cb = &list_cb;
+		zb_secur_ic_get_list_req(buf);
+		return 0;
+	}
+
+	static uint16_t finish_delayed(int status, uint8_t* outdata, uint16_t outlen) {
+		(void)outlen;
+		*outdata++ = STATUS_CATEGORY_GENERIC;
+		*outdata++ = static_cast<uint8_t>(status);
+		auto& s = snap();
+		*outdata++ = s.total;
+		*outdata++ = s.start_index;
+		*outdata++ = (status == GENERIC_OK) ? s.count : 0;
+		uint16_t out = 5;
+		if (status == GENERIC_OK) {
+			for (uint8_t i = 0; i < s.count; ++i) {
+				const auto& e = s.entries[i];
+				uint8_t type = e.options & 3;
+				memcpy(outdata, e.device_address, sizeof(e.device_address));
+				outdata += sizeof(e.device_address);
+				*outdata++ = type;
+				size_t ic_len = ic_wire_len_by_type[type];
+				memcpy(outdata, e.installcode, ic_len);
+				outdata += ic_len;
+				out += sizeof(e.device_address) + 1 + ic_len;
+			}
+		}
+		return out;
+	}
+};
+SINGLE_CMD_DELAYED_DECL(SECUR_GET_IC_LIST)
+
+// ---------------------------------------------------------------------
+// SECUR_GET_IC_BY_IDX (0x0519) — spec §3.5.6.9. index u8; response: entry
+// {ieee8, type u8, IC[len(type)]}.
+template <>
+struct zb_ncp::cmd_handle<SECUR_GET_IC_BY_IDX> : delayed_cmd_process<SECUR_GET_IC_BY_IDX, single_cmd_delayed> {
+	static constexpr const char* name = "SECUR_GET_IC_BY_IDX";
+	static constexpr size_t resp_buffer_size = 2 + 8 + 1 + 18;
+	static_assert(sizeof(zb_secur_ic_get_by_idx_resp_t) == 29, "IC by-index response layout");
+
+	struct snapshot_t {
+		zb_secur_ic_get_by_idx_resp_t resp;
+	};
+	// ZBOSS-task-only (by_idx_cb → response → finish_delayed, same task).
+	static snapshot_t& snap() {
+		static snapshot_t s{};
+		return s;
+	}
+
+	static void by_idx_cb(zb_uint8_t bufid) {
+		auto& s = snap();
+		s.resp = *ZB_BUF_GET_PARAM(bufid, zb_secur_ic_get_by_idx_resp_t);
+		zb_buf_free(bufid);
+		response(ic_status_from_u8(s.resp.status));
+	}
+
+	static int start_delayed(const void* cmddata, uint16_t cmdlen) {
+		if (cmdlen < 1) {
+			return GENERIC_INVALID_PARAMETER;
+		}
+		zb_bufid_t buf = zb_buf_get_out();
+		if (!buf) {
+			return GENERIC_NO_RESOURCES;
+		}
+		auto* req = ZB_BUF_GET_PARAM(buf, zb_secur_ic_get_by_idx_req_t);
+		req->ic_index = *static_cast<const uint8_t*>(cmddata);
+		req->response_cb = &by_idx_cb;
+		zb_secur_ic_get_by_idx_req(buf);
+		return 0;
+	}
+
+	static uint16_t finish_delayed(int status, uint8_t* outdata, uint16_t outlen) {
+		(void)outlen;
+		*outdata++ = STATUS_CATEGORY_GENERIC;
+		*outdata++ = static_cast<uint8_t>(status);
+		if (status == GENERIC_OK) {
+			auto& r = snap().resp;
+			memcpy(outdata, r.device_address, sizeof(r.device_address));
+			outdata += sizeof(r.device_address);
+			uint8_t type = r.ic_type & 3;
+			*outdata++ = type;
+			size_t ic_len = ic_wire_len_by_type[type];
+			memcpy(outdata, r.installcode, ic_len);
+			outdata += ic_len;
+			return 2 + sizeof(r.device_address) + 1 + ic_len;
+		}
+		return 2;
+	}
+};
+SINGLE_CMD_DELAYED_DECL(SECUR_GET_IC_BY_IDX)
+
+// ---------------------------------------------------------------------
+// SECUR_REMOVE_ALL_IC (0x051a) — spec §3.5.6.10. No payload.
+template <>
+struct zb_ncp::cmd_handle<SECUR_REMOVE_ALL_IC> : delayed_cmd_process<SECUR_REMOVE_ALL_IC, single_cmd_delayed> {
+	static constexpr const char* name = "SECUR_REMOVE_ALL_IC";
+	static constexpr size_t resp_buffer_size = 2;
+
+	static void remove_all_cb(zb_uint8_t bufid) {
+		auto* resp = ZB_BUF_GET_PARAM(bufid, zb_secur_ic_remove_all_resp_t);
+		uint8_t st = resp->status;
+		zb_buf_free(bufid);
+		response(ic_status_from_u8(st));
+	}
+
+	static int start_delayed(const void* cmddata, uint16_t cmdlen) {
+		(void)cmddata; (void)cmdlen;
+		zb_bufid_t buf = zb_buf_get_out();
+		if (!buf) {
+			return GENERIC_NO_RESOURCES;
+		}
+		auto* req = ZB_BUF_GET_PARAM(buf, zb_secur_ic_remove_all_req_t);
+		req->response_cb = &remove_all_cb;
+		zb_secur_ic_remove_all_req(buf);
+		return 0;
+	}
+
+	static uint16_t finish_delayed(int status, uint8_t* outdata, uint16_t outlen) {
+		(void)outlen;
+		outdata[0] = STATUS_CATEGORY_GENERIC;
+		outdata[1] = static_cast<uint8_t>(status);
+		return 2;
+	}
+};
+SINGLE_CMD_DELAYED_DECL(SECUR_REMOVE_ALL_IC)
+
+// ---------------------------------------------------------------------
+// SECUR_NWK_INITIATE_KEY_SWITCH_PROCEDURE (0x0517) — spec §3.5.6.7. No
+// payload, not blocking. zb_secur_nwk_key_switch_procedure() is ZC-only,
+// self-allocates its buffer when param=0 and returns void; the procedure
+// itself runs asynchronously on the stack. The host gets the generic OK
+// once the procedure has been kicked off (bench verification required:
+// only meaningful on a network running with keys to switch, i.e. after a
+// TC switch/turnaround scenario).
+template <>
+struct zb_ncp::cmd_handle<SECUR_NWK_INITIATE_KEY_SWITCH_PROCEDURE> : immediate_cmd_process<SECUR_NWK_INITIATE_KEY_SWITCH_PROCEDURE> {
+	static constexpr const char* name = "SECUR_KEY_SWITCH";
+	static constexpr size_t resp_buffer_size = 2;
+	static size_t process_immediate(const void* inbuffer, size_t inlen, uint8_t* outdata, size_t outdata_size) {
+		(void)inbuffer; (void)inlen; (void)outdata_size;
+		ESP_LOGI(TAG, "%s: initiating key switch procedure", name);
+		zb_secur_nwk_key_switch_procedure(0);
+		outdata[0] = STATUS_CATEGORY_GENERIC;
+		outdata[1] = GENERIC_OK;
+		return 2;
+	}
+};
+
+// ---------------------------------------------------------------------
+// NWK_ENABLE_PAN_ID_CONFLICT_RESOLUTION (0x042f) — spec §3.5.5.37.
+// Roadmap item 5: NOT enabled automatically at startup — the host opts in
+// by sending enable=1 (docs/roadmap.md). The 0x041a RESOLVE / 0x041b IND
+// calls stay unimplemented: the spec marks them "Not implemented" and the
+// host's frame parser rejects unknown indications.
+template <>
+struct zb_ncp::cmd_handle<NWK_ENABLE_PAN_ID_CONFLICT_RESOLUTION> : immediate_cmd_process<NWK_ENABLE_PAN_ID_CONFLICT_RESOLUTION>,
+		general_status_arg<NWK_ENABLE_PAN_ID_CONFLICT_RESOLUTION, uint8_t> {
+	static void process_status_arg(ncp_generic_status_t& status, uint8_t enable) {
+		ESP_LOGI(TAG, "PAN ID conflict resolution: %s", enable ? "enable" : "disable");
+		zb_enable_panid_conflict_resolution(enable ? ZB_TRUE : ZB_FALSE);
+		status = GENERIC_OK;
+	}
+};
+
+// ---------------------------------------------------------------------
+// NWK_ENABLE_AUTO_PAN_ID_CONFLICT_RESOLUTION (0x0430) — spec §3.5.5.38.
+// Also enables the plain resolution (documented ZBOSS behaviour).
+template <>
+struct zb_ncp::cmd_handle<NWK_ENABLE_AUTO_PAN_ID_CONFLICT_RESOLUTION> : immediate_cmd_process<NWK_ENABLE_AUTO_PAN_ID_CONFLICT_RESOLUTION>,
+		general_status_arg<NWK_ENABLE_AUTO_PAN_ID_CONFLICT_RESOLUTION, uint8_t> {
+	static void process_status_arg(ncp_generic_status_t& status, uint8_t enable) {
+		ESP_LOGI(TAG, "auto PAN ID conflict resolution: %s", enable ? "enable" : "disable");
+		zb_enable_auto_pan_id_conflict_resolution(enable ? ZB_TRUE : ZB_FALSE);
+		status = GENERIC_OK;
+	}
+};
+
