@@ -47,6 +47,13 @@ esp_err_t strip_led_set(int on, int effect, int brightness);
 /** Snapshot of the current state (any pointer may be NULL). */
 void strip_led_state(int *on, int *effect, int *brightness);
 
+/** Health alert override: while active, the strip pulses red regardless of
+ *  the user effect (even when the strip was off). Not persisted. */
+void strip_led_alert(bool active);
+
+/** True while the health alert override is active. */
+bool strip_led_alert_active(void);
+
 /** Stable effect name for the status JSON ("solid", "rainbow", ...). */
 const char *strip_effect_name(int effect);
 

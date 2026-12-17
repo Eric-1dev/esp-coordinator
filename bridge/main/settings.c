@@ -23,6 +23,8 @@ void settings_defaults(bridge_settings_t *out)
 {
     memset(out, 0, sizeof(*out));
     out->dhcp = true;
+    strlcpy(out->ntp_server, "pool.ntp.org", sizeof(out->ntp_server));
+    strlcpy(out->tz, "MSK-3", sizeof(out->tz));
 }
 
 esp_err_t settings_load(bridge_settings_t *out)
@@ -47,6 +49,8 @@ esp_err_t settings_load(bridge_settings_t *out)
     get_str(h, "dns", out->dns, sizeof(out->dns), "");
     get_str(h, "wuser", out->web_user, sizeof(out->web_user), "");
     get_str(h, "wpass", out->web_pass, sizeof(out->web_pass), "");
+    get_str(h, "ntp", out->ntp_server, sizeof(out->ntp_server), "pool.ntp.org");
+    get_str(h, "tz", out->tz, sizeof(out->tz), "MSK-3");
 
     uint8_t dhcp = 1;
     if (nvs_get_u8(h, "dhcp", &dhcp) == ESP_OK) {
@@ -90,6 +94,12 @@ esp_err_t settings_save(const bridge_settings_t *cfg)
     }
     if (err == ESP_OK) {
         err = nvs_set_str(h, "wpass", cfg->web_pass);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_str(h, "ntp", cfg->ntp_server);
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_str(h, "tz", cfg->tz);
     }
     if (err == ESP_OK) {
         err = nvs_commit(h);

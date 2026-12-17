@@ -239,6 +239,60 @@ function renderStatus(st) {
   setText('uptime', fmtUptime(st.uptime));
   setText('reset-reason', RESET_REASONS[st.reset_reason] || `#${st.reset_reason}`);
 
+  /* Radio health (background GET_DIAGNOSTICS polling). */
+  const rState = $('radio-state');
+  if (rState) {
+    if (st.radio_alert) {
+      rState.textContent = 'проблема';
+      rState.className = 'state-warn';
+    } else if (st.radio_ok) {
+      rState.textContent = 'в норме';
+      rState.className = 'state-ok';
+    } else {
+      rState.textContent = st.radio_valid ? 'не отвечает' : 'нет данных';
+      rState.className = st.radio_valid ? 'state-warn' : 'state-muted';
+    }
+    rState.title = st.radio_alert ? (st.radio_alert_reason || '') : '';
+
+    const reasonEl = $('radio-alert-reason');
+    if (reasonEl) {
+      reasonEl.hidden = !st.radio_alert;
+      reasonEl.textContent = st.radio_alert ? (st.radio_alert_reason || '') : '';
+    }
+    setText('radio-age', st.radio_valid
+      ? `${fmtUptime(st.radio_age || 0)} назад`
+      : '—');
+    if (st.radio_valid) {
+      setText('radio-uptime', fmtUptime(st.radio_uptime));
+      setText('radio-heap', fmtBytes(st.radio_heap));
+      setText('radio-tx-drops', fmtNum(st.radio_tx_drops));
+      setText('radio-bytes', `${fmtBytes(st.radio_host_rx)} / ${fmtBytes(st.radio_ncp_tx)}`);
+      setText('radio-reset', RESET_REASONS[st.radio_reset_reason] || `#${st.radio_reset_reason}`);
+      setText('radio-safe', st.radio_safe_mode ? 'да' : 'нет');
+      setText('radio-fails', st.radio_boot_fails || 0);
+      const zb = $('radio-zboss');
+      zb.textContent = st.radio_zboss ? 'жив' : 'не поднялся';
+      zb.className = st.radio_zboss ? 'state-ok' : 'state-warn';
+      const net = $('radio-net');
+      net.textContent = st.radio_net_up ? 'поднята' : 'не поднята';
+      net.className = st.radio_net_up ? 'state-ok' : 'state-muted';
+    }
+  }
+
+  /* Wall clock from SNTP. */
+  if (st.time_synced && st.epoch) {
+    setText('wall-time', new Date(st.epoch * 1000).toLocaleString());
+    const ns = $('ntp-state');
+    ns.textContent = 'синхронизировано';
+    ns.className = 'state-ok';
+  } else {
+    setText('wall-time', '—');
+    const ns = $('ntp-state');
+    ns.textContent = st.time_synced ? 'синхронизировано' : 'нет синхронизации';
+    ns.className = st.time_synced ? 'state-ok' : 'state-muted';
+  }
+  setText('ntp-server', st.ntp_server || '—');
+
   /* Provisioning AP notice */
   state.apSsid = st.ap_ssid || '';
   const apCard = $('ap-card');
@@ -497,6 +551,10 @@ async function loadConfig() {
     $('open-network').checked = !!(cfg.ssid && !cfg.password_set);
     syncOpenNetwork();
 
+    /* SNTP settings live next to the network ones. */
+    $('ntp-server').value = cfg.ntp_server || '';
+    $('ntp-tz').value = cfg.tz || '';
+
     setMode(cfg.dhcp ? 'dhcp' : 'static');
   } catch (e) {
     toast(e.message, 'error');
@@ -678,6 +736,28 @@ async function saveConfig() {
   }
 }
 
+/* ── Time (SNTP) ─────────────────────────────────────────── */
+
+async function saveTime() {
+  const server = $('ntp-server').value.trim();
+  const tz = $('ntp-tz').value.trim();
+  if (!server) {
+    toast('Укажите NTP-сервер', 'error');
+    return;
+  }
+
+  const btn = $('ntp-save-btn');
+  btn.disabled = true;
+  try {
+    await formPost('/api/time', new URLSearchParams({ server, tz }));
+    toast('Настройки времени применены', 'ok');
+  } catch (e) {
+    toast(e.message, 'error', 6000);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 /* ── Access (web auth) ───────────────────────────────────── */
 
 async function loadAccess() {
@@ -792,6 +872,24 @@ async function restartRadio() {
     toast(e.message, 'error', 6000);
   } finally {
     setTimeout(() => { btn.disabled = false; }, 1500);
+  }
+}
+
+/* Manual GET_DIAGNOSTICS poll: happens automatically every 30 s whenever
+ * Zigbee2MQTT is not using the link, this just forces it right now. */
+async function radioDiag() {
+  const btn = $('radio-diag-btn');
+  btn.disabled = true;
+  btn.textContent = 'Опрашиваю…';
+  try {
+    await formPost('/api/radio/diag', new URLSearchParams());
+    toast('Радио ответило', 'ok');
+  } catch (e) {
+    toast(e.message, 'error', 6000);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Опросить сейчас';
+    refreshStatus();
   }
 }
 
@@ -1141,13 +1239,18 @@ function renderEvents(data) {
   }
 
   const now = Date.now();
+  const synced = data.time_synced === true;
   box.innerHTML = events.slice().reverse().map((e) => {
     const k = EVENT_KINDS[e.kind] || { icon: '·', label: e.kind, cls: '' };
-    const ago = e.ts ? fmtUptime(Math.max(0, Math.floor((now / 1000) - e.ts)) || 1) : '—';
+    /* With SNTP synced the backend sends the wall-clock epoch; before the
+     * first sync events stay boot-relative and are shown as "ago". */
+    const time = synced && e.epoch
+      ? new Date(e.epoch * 1000).toLocaleString()
+      : (e.ts ? `${fmtUptime(Math.max(0, Math.floor((now / 1000) - e.ts)) || 1)} назад` : '—');
     return `<div class="event-row ${k.cls}">` +
       `<span class="ev-icon" aria-hidden="true">${k.icon}</span>` +
       `<span class="ev-detail">${k.label}: ${escapeHtml(e.detail || '')}</span>` +
-      `<span class="ev-time mono" title="через ${fmtUptime(e.ts || 0)} после старта">${ago} назад</span>` +
+      `<span class="ev-time mono" title="через ${fmtUptime(e.ts || 0)} после старта">${time}</span>` +
       `</div>`;
   }).join('');
 }
@@ -1206,6 +1309,8 @@ function init() {
   $('save-btn').addEventListener('click', saveConfig);
   $('restart-btn').addEventListener('click', restartDevice);
   $('radio-restart-btn').addEventListener('click', restartRadio);
+  $('radio-diag-btn').addEventListener('click', radioDiag);
+  $('ntp-save-btn').addEventListener('click', saveTime);
   $('factory-btn').addEventListener('click', factoryReset);
 
   $('strip-btn').addEventListener('click', toggleStrip);

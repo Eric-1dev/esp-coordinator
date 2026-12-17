@@ -78,6 +78,45 @@
           <div><dt>Последний сброс</dt><dd id="reset-reason">—</dd></div>
         </dl>
       </article>
+
+      <article class="card">
+        <h2><span class="icon">✚</span> Радио</h2>
+        <p class="hint">
+          Данные из NCP-команды GET_DIAGNOSTICS: мост опрашивает радио раз в
+          30 секунд, когда Zigbee2MQTT не занимает линк. При проблемах
+          подсветка корпуса мигает красным.
+        </p>
+        <dl class="kv">
+          <div><dt>Состояние</dt><dd id="radio-state">—</dd></div>
+          <div><dt>Данные получены</dt><dd id="radio-age" class="mono">—</dd></div>
+          <div><dt>Аптайм радио</dt><dd id="radio-uptime" class="mono">—</dd></div>
+          <div><dt>Мин. RAM</dt><dd id="radio-heap" class="mono">—</dd></div>
+          <div><dt>ZBOSS</dt><dd id="radio-zboss">—</dd></div>
+          <div><dt>Zigbee-сеть</dt><dd id="radio-net">—</dd></div>
+          <div><dt>Сброс радио</dt><dd id="radio-reset">—</dd></div>
+          <div><dt>Safe mode</dt><dd id="radio-safe">—</dd></div>
+          <div><dt>Сбоев загрузки</dt><dd id="radio-fails" class="mono">—</dd></div>
+          <div><dt>TX потеряно</dt><dd id="radio-tx-drops" class="mono">—</dd></div>
+          <div><dt>Байт TX/RX</dt><dd id="radio-bytes" class="mono">—</dd></div>
+        </dl>
+        <p class="hint" id="radio-alert-reason" hidden></p>
+        <div class="actions">
+          <button class="btn" id="radio-diag-btn" type="button">Опросить сейчас</button>
+        </div>
+      </article>
+
+      <article class="card">
+        <h2><span class="icon">⏱</span> Время</h2>
+        <dl class="kv">
+          <div><dt>Текущее время</dt><dd id="wall-time" class="mono">—</dd></div>
+          <div><dt>SNTP</dt><dd id="ntp-state">—</dd></div>
+          <div><dt>Сервер</dt><dd id="ntp-server" class="mono">—</dd></div>
+        </dl>
+        <p class="hint">
+          Синхронизация по NTP запускается после подключения к Wi-Fi. До
+          первой синхронизации журнал событий показывает время от запуска.
+        </p>
+      </article>
     </div>
 
     <article class="card notice-card" id="ap-card" hidden>
@@ -237,6 +276,31 @@
             настройке через точку доступа страница останется доступной.
           </p>
         </div>
+      </div>
+    </article>
+
+    <article class="card">
+      <h2><span class="icon">⏱</span> Время (SNTP)</h2>
+      <p class="hint">
+        Сервер точного времени и часовой пояс для журнала событий. Применяется
+        сразу, без перезагрузки. Часовой пояс — POSIX-строка (для Москвы
+        <code>MSK-3</code>, POSIX отстаёт от привычного написания знаком).
+      </p>
+
+      <div class="field">
+        <label for="ntp-server">NTP-сервер</label>
+        <input id="ntp-server" maxlength="64" autocomplete="off" spellcheck="false"
+               placeholder="pool.ntp.org">
+      </div>
+
+      <div class="field">
+        <label for="ntp-tz">Часовой пояс (POSIX TZ)</label>
+        <input id="ntp-tz" maxlength="32" autocomplete="off" spellcheck="false"
+               placeholder="MSK-3">
+      </div>
+
+      <div class="actions">
+        <button class="btn btn-primary" id="ntp-save-btn" type="button">Применить</button>
       </div>
     </article>
 

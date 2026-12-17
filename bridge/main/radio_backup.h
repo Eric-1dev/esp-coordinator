@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "radio_diag.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -67,6 +68,14 @@ esp_err_t radio_backup_read(uint8_t *raw, size_t raw_cap, radio_backup_info_t *i
  * reconnects to a freshly booted coordinator.
  */
 esp_err_t radio_backup_restore(const uint8_t *raw, size_t len);
+
+/**
+ * One-shot GET_DIAGNOSTICS (0x009E) probe. Runs only when no TCP host owns
+ * the NCP link (returns ESP_ERR_INVALID_STATE otherwise) and is serialized
+ * with backup/restore sessions through the same busy flag. On success fills
+ * `out` and returns ESP_OK.
+ */
+esp_err_t radio_ncp_diag_poll(radio_diag_t *out);
 
 #ifdef __cplusplus
 }

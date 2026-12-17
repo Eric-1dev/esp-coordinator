@@ -11,6 +11,8 @@
 #include "freertos/task.h"
 
 #include "events.h"
+#include "ntp.h"
+#include "radio_diag.h"
 #include "radio_reset.h"
 #include "stats.h"
 #include "strip_led.h"
@@ -105,6 +107,15 @@ void app_main(void)
     if (stats_err != ESP_OK) {
         ESP_LOGW(TAG, "stats init failed: %s", esp_err_to_name(stats_err));
     }
+
+    /* SNTP with the stored server/timezone (starts once the netif is up). */
+    bridge_settings_t ntp_cfg;
+    wifi_mgr_get_config(&ntp_cfg);
+    ntp_apply(ntp_cfg.ntp_server, ntp_cfg.tz);
+
+    /* Best-effort radio health polling (GET_DIAGNOSTICS) for the UI and the
+     * strip LED alert; skipped while a TCP host owns the NCP link. */
+    radio_diag_init();
 
     xTaskCreate(status_task, "status", 3072, NULL, 3, NULL);
 }

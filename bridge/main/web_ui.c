@@ -20,7 +20,9 @@
 #include "freertos/task.h"
 
 #include "events.h"
+#include "ntp.h"
 #include "radio_backup.h"
+#include "radio_diag.h"
 #include "radio_reset.h"
 #include "settings.h"
 #include "stats.h"
@@ -920,6 +922,39 @@ static size_t build_status_json(char *buf, size_t cap)
     jw_string(&w, strip_effect_name(strip_effect));
     jw_printf(&w, ",\"strip_brightness\":%d", strip_bright);
 
+    /* Radio health, polled by GET_DIAGNOSTICS in the background. */
+    radio_diag_state_t diag;
+    radio_diag_state(&diag);
+    jw_printf(&w, ",\"radio_ok\":%s", diag.reachable ? "true" : "false");
+    jw_printf(&w, ",\"radio_alert\":%s", diag.alert ? "true" : "false");
+    jw_raw(&w, ",\"radio_alert_reason\":");
+    jw_string(&w, diag.alert_reason);
+    jw_printf(&w, ",\"radio_age\":%u", (unsigned)diag.age_sec);
+    jw_printf(&w, ",\"radio_fail_streak\":%u", (unsigned)diag.fail_streak);
+    jw_printf(&w, ",\"radio_valid\":%s", diag.diag.valid ? "true" : "false");
+    if (diag.diag.valid) {
+        const radio_diag_t *d = &diag.diag;
+        jw_printf(&w, ",\"radio_uptime\":%u", (unsigned)d->uptime_sec);
+        jw_printf(&w, ",\"radio_heap\":%u", (unsigned)d->min_free_heap);
+        jw_printf(&w, ",\"radio_host_rx\":%u", (unsigned)d->host_rx_bytes);
+        jw_printf(&w, ",\"radio_ncp_tx\":%u", (unsigned)d->ncp_tx_bytes);
+        jw_printf(&w, ",\"radio_tx_drops\":%u", (unsigned)d->ncp_tx_drops);
+        jw_printf(&w, ",\"radio_reset_reason\":%u", (unsigned)d->reset_reason);
+        jw_printf(&w, ",\"radio_safe_mode\":%s", d->safe_mode ? "true" : "false");
+        jw_printf(&w, ",\"radio_boot_fails\":%u", (unsigned)d->boot_fail_count);
+        jw_printf(&w, ",\"radio_zboss\":%s", d->zboss_alive ? "true" : "false");
+        jw_printf(&w, ",\"radio_net_up\":%s", d->net_state ? "true" : "false");
+    }
+
+    /* Wall clock (SNTP) for the UI and the event log. */
+    jw_printf(&w, ",\"time_synced\":%s", ntp_synced() ? "true" : "false");
+    jw_printf(&w, ",\"epoch\":%lld", ntp_synced()
+                  ? (long long)((int64_t)(esp_timer_get_time() / 1000000LL) +
+                                ntp_time_base())
+                  : (long long)0);
+    jw_raw(&w, ",\"ntp_server\":");
+    jw_string(&w, cfg.ntp_server);
+
     char mdns_name[48];
     snprintf(mdns_name, sizeof(mdns_name), "%s.local", CONFIG_BRIDGE_HOSTNAME);
     jw_raw(&w, ",\"mdns\":");
@@ -936,7 +971,7 @@ static esp_err_t status_get(httpd_req_t *req)
         return ESP_OK;
     }
 
-    char buf[2304];
+    char buf[3072];
     size_t len = build_status_json(buf, sizeof(buf));
     if (len == (size_t)-1) {
         return send_error(req, "500 Internal Server Error", "internal buffer overflow");
@@ -1038,11 +1073,14 @@ static esp_err_t events_get(httpd_req_t *req)
         }
         jw_printf(&w, "{\"ts\":%u,\"kind\":", events[i].ts);
         jw_string(&w, kind);
+        /* Wall-clock seconds when SNTP has synced this boot. */
+        jw_printf(&w, ",\"epoch\":%lld",
+                  (long long)((int64_t)events[i].ts + events_time_base()));
         jw_raw(&w, ",\"detail\":");
         jw_string(&w, events[i].detail);
         jw_raw(&w, "}");
     }
-    jw_raw(&w, "]}");
+    jw_printf(&w, "],\"time_synced\":%s}", ntp_synced() ? "true" : "false");
 
     esp_err_t rc = send_json(req, "200 OK", &w);
     free(buf);
@@ -1077,6 +1115,15 @@ static esp_err_t config_get(httpd_req_t *req)
     jw_printf(&w, ",\"ap_active\":%s", wifi_mgr_ap_active() ? "true" : "false");
     jw_raw(&w, ",\"ap_ssid\":");
     jw_string(&w, wifi_mgr_ap_ssid());
+    jw_raw(&w, ",\"ntp_server\":");
+    jw_string(&w, cfg.ntp_server);
+    jw_raw(&w, ",\"tz\":");
+    jw_string(&w, cfg.tz);
+    jw_printf(&w, ",\"time_synced\":%s", ntp_synced() ? "true" : "false");
+    jw_printf(&w, ",\"epoch\":%lld", ntp_synced()
+                  ? (long long)((int64_t)(esp_timer_get_time() / 1000000LL) +
+                                ntp_time_base())
+                  : (long long)0);
     jw_raw(&w, "}");
 
     return send_json(req, "200 OK", &w);
@@ -1415,6 +1462,113 @@ static esp_err_t led_post(httpd_req_t *req)
     httpd_resp_set_type(req, "application/json; charset=utf-8");
     httpd_resp_sendstr(req, resp);
     return ESP_OK;
+}
+
+/* Manual GET_DIAGNOSTICS poll (also runs on a 30 s schedule). The poll is
+ * skipped while Zigbee2MQTT owns the NCP link -- report that to the user
+ * instead of kicking the client out. */
+static esp_err_t radio_diag_post(httpd_req_t *req)
+{
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
+    radio_diag_state_t diag;
+    esp_err_t err = radio_diag_poll_now();
+    radio_diag_state(&diag);
+
+    if (err == ESP_ERR_INVALID_STATE) {
+        return send_error(req, "409 Conflict",
+                          tcp_bridge_connected()
+                              ? "Zigbee2MQTT подключён — опрос отложен до его отключения"
+                              : "Опрос радио занят");
+    }
+    if (err != ESP_OK) {
+        return send_error(req, "504 Gateway Timeout", "Радио не ответило");
+    }
+    if (!diag.diag.valid) {
+        return send_error(req, "502 Bad Gateway", "Радио ответило некорректно");
+    }
+
+    char resp[64];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"uptime\":%u}",
+             (unsigned)diag.diag.uptime_sec);
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_sendstr(req, resp);
+    return ESP_OK;
+}
+
+/* SNTP settings: applied immediately, without a reboot (unlike the network
+ * config, the NTP server needs no interface restart). */
+static esp_err_t time_get(httpd_req_t *req)
+{
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
+    bridge_settings_t cfg;
+    wifi_mgr_get_config(&cfg);
+
+    char buf[256];
+    jw_t w;
+    jw_init(&w, buf, sizeof(buf));
+    jw_raw(&w, "{\"ok\":true,\"server\":");
+    jw_string(&w, cfg.ntp_server);
+    jw_raw(&w, ",\"tz\":");
+    jw_string(&w, cfg.tz);
+    jw_printf(&w, ",\"synced\":%s", ntp_synced() ? "true" : "false");
+    jw_printf(&w, ",\"epoch\":%lld", ntp_synced()
+                  ? (long long)((int64_t)(esp_timer_get_time() / 1000000LL) +
+                                ntp_time_base())
+                  : (long long)0);
+    jw_raw(&w, "}");
+    return send_json(req, "200 OK", &w);
+}
+
+static esp_err_t time_post(httpd_req_t *req)
+{
+    if (!auth_check(req)) {
+        return ESP_OK;
+    }
+
+    char body[BODY_MAX];
+    if (read_body(req, body, sizeof(body)) != ESP_OK) {
+        return send_error(req, "400 Bad Request", "Некорректный запрос");
+    }
+
+    bridge_settings_t cur;
+    wifi_mgr_get_config(&cur);
+    bridge_settings_t next = cur;
+
+    char server[SETTINGS_NTP_MAX + 1] = "";
+    char tz[SETTINGS_TZ_MAX + 1] = "";
+    form_value(body, "server", server, sizeof(server));
+    form_value(body, "tz", tz, sizeof(tz));
+
+    if (server[0] != '\0' && strlen(server) > SETTINGS_NTP_MAX) {
+        return send_error(req, "400 Bad Request", "Слишком длинное имя сервера");
+    }
+    if (strlen(tz) > SETTINGS_TZ_MAX) {
+        return send_error(req, "400 Bad Request", "Слишком длинная TZ-строка");
+    }
+    if (server[0] == '\0') {
+        strlcpy(server, cur.ntp_server[0] != '\0' ? cur.ntp_server : "pool.ntp.org",
+                sizeof(server));
+    }
+    if (tz[0] == '\0') {
+        strlcpy(tz, cur.tz[0] != '\0' ? cur.tz : "MSK-3", sizeof(tz));
+    }
+
+    strlcpy(next.ntp_server, server, sizeof(next.ntp_server));
+    strlcpy(next.tz, tz, sizeof(next.tz));
+    if (settings_save(&next) != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "Не удалось сохранить настройки");
+    }
+
+    ntp_apply(next.ntp_server, next.tz);
+    ESP_LOGI(TAG, "time settings applied: server=\"%s\" tz=\"%s\"",
+             next.ntp_server, next.tz);
+    return send_ok(req);
 }
 
 /* Switch back to the other (previously flashed) OTA partition and reboot.
@@ -1877,7 +2031,7 @@ static esp_err_t ws_handler(httpd_req_t *req)
 static void ws_push_task(void *arg)
 {
     (void)arg;
-    static char buf[2560];
+    static char buf[3072];
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(2000));
@@ -1979,6 +2133,9 @@ esp_err_t web_ui_start(void)
         { .uri = "/api/radio/restart", .method = HTTP_POST, .handler = radio_restart_post },
         { .uri = "/api/radio/backup", .method = HTTP_GET, .handler = radio_backup_get },
         { .uri = "/api/radio/restore", .method = HTTP_POST, .handler = radio_restore_post },
+        { .uri = "/api/radio/diag", .method = HTTP_POST, .handler = radio_diag_post },
+        { .uri = "/api/time", .method = HTTP_GET, .handler = time_get },
+        { .uri = "/api/time", .method = HTTP_POST, .handler = time_post },
         { .uri = "/api/led", .method = HTTP_POST, .handler = led_post },
         { .uri = "/api/ota", .method = HTTP_POST, .handler = ota_post },
         { .uri = "/api/ota/rollback", .method = HTTP_POST, .handler = ota_rollback_post },

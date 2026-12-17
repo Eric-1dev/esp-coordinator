@@ -18,6 +18,21 @@ static size_t s_head; /* next write slot */
 static size_t s_len;
 static SemaphoreHandle_t s_lock;
 
+/* Wall-clock bridge: epoch = uptime_sec + base, set by the SNTP module on
+ * the first sync. Events recorded before the sync get a shifted-but-sane
+ * epoch (standard behaviour for devices without a battery-backed RTC). */
+static volatile int64_t s_time_base;
+
+void events_set_time_base(int64_t base)
+{
+    s_time_base = base;
+}
+
+int64_t events_time_base(void)
+{
+    return s_time_base;
+}
+
 static const char *kind_str(uint8_t kind)
 {
     switch (kind) {

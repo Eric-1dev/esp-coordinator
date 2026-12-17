@@ -15,6 +15,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "ntp.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "wifi";
@@ -110,6 +111,8 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         }
         update_rssi_locked();
         unlock();
+        /* The interface is up (static IP case); SNTP can start. */
+        ntp_network_up();
         return;
     }
 
@@ -148,6 +151,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         unlock();
         ESP_LOGI(TAG, "got ip " IPSTR ", rssi %d dBm, dns %s",
                  IP2STR(&ev->ip_info.ip), rssi, dns);
+        ntp_network_up();
         return;
     }
 }

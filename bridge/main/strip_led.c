@@ -41,6 +41,7 @@ static bool s_avail = false;
 static int s_on = 1;
 static int s_effect = STRIP_EFFECT_SOLID;
 static int s_bright = STRIP_BRIGHT_DEFAULT;
+static bool s_alert = false; /* health alert: overrides on/effect, not saved */
 static SemaphoreHandle_t s_lock = NULL;
 
 /* rmt_transmit rejects config==NULL (ESP_ERR_INVALID_ARG); zeroed struct =
@@ -159,15 +160,32 @@ static void render_task(void *arg)
 
     for (;;) {
         int on, effect, bright;
+        bool alert;
         xSemaphoreTake(s_lock, portMAX_DELAY);
         on = s_on;
         effect = s_effect;
         bright = s_bright;
+        alert = s_alert;
         xSemaphoreGive(s_lock);
 
         /* UI scale: the stored 0..100 value maps to real hardware output
          * (100 -> STRIP_BRIGHT_SCALE_PERCENT). */
         bright = (bright * STRIP_BRIGHT_SCALE_PERCENT + 50) / 100;
+
+        if (alert) {
+            /* Radio health problem: the whole ring pulses red, overriding
+             * the user effect until the situation clears. Not persisted. */
+            const uint16_t n = CONFIG_BRIDGE_STRIP_LED_COUNT;
+            const uint16_t val = (t % 16) < 8 ? 140 : 40;
+            for (uint16_t i = 0; i < n; i++) {
+                put_hsv(i, 0, val, bright);
+            }
+            send_frame();
+            was_on = true;
+            t++;
+            vTaskDelay(pdMS_TO_TICKS(RENDER_PERIOD_MS));
+            continue;
+        }
 
         if (!on) {
             /* Go dark exactly once (keep the frame latched in the strip),
@@ -445,6 +463,27 @@ void strip_led_state(int *on, int *effect, int *brightness)
     xSemaphoreGive(s_lock);
 }
 
+void strip_led_alert(bool active)
+{
+    if (s_lock == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_alert = active;
+    xSemaphoreGive(s_lock);
+}
+
+bool strip_led_alert_active(void)
+{
+    if (s_lock == NULL) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const bool alert = s_alert;
+    xSemaphoreGive(s_lock);
+    return alert;
+}
+
 const char *strip_effect_name(int effect)
 {
     return (effect >= 0 && effect < STRIP_EFFECT_COUNT)
@@ -483,6 +522,8 @@ void strip_led_state(int *on, int *effect, int *brightness)
     if (effect != NULL) *effect = 0;
     if (brightness != NULL) *brightness = 0;
 }
+void strip_led_alert(bool active) { (void)active; }
+bool strip_led_alert_active(void) { return false; }
 const char *strip_effect_name(int effect) { (void)effect; return "?"; }
 esp_err_t strip_led_erase_state(void) { return ESP_OK; }
 

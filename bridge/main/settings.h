@@ -13,6 +13,8 @@ extern "C" {
 #define SETTINGS_PASSWORD_MAX 64
 #define SETTINGS_IP_STR_MAX   16
 #define SETTINGS_USER_MAX     32
+#define SETTINGS_NTP_MAX      64
+#define SETTINGS_TZ_MAX       32
 
 typedef struct {
     char ssid[SETTINGS_SSID_MAX + 1];
@@ -25,6 +27,9 @@ typedef struct {
     /* Web UI login (HTTP Basic). Empty user = authentication disabled. */
     char web_user[SETTINGS_USER_MAX + 1];
     char web_pass[SETTINGS_PASSWORD_MAX + 1];
+    /* SNTP: NTP server name and POSIX TZ string (wall-clock in the UI). */
+    char ntp_server[SETTINGS_NTP_MAX + 1];
+    char tz[SETTINGS_TZ_MAX + 1];
 } bridge_settings_t;
 
 /** Fill the struct with factory defaults (DHCP, no network selected). */

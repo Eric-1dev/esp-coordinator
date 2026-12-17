@@ -8,6 +8,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include "radio_diag.h"
 #include "radio_reset.h"
 #include "tcp_bridge.h"
 #include "uart_link.h"
@@ -18,6 +19,7 @@ static const char *TAG = "radio_bkp";
 #define NCP_CMD_GET_NETWORK_BACKUP      0x0099
 #define NCP_CMD_RESTORE_NETWORK         0x009A
 #define NCP_CMD_GET_STRUCTURED_BACKUP   0x009B
+#define NCP_CMD_GET_DIAGNOSTICS         0x009E
 
 #define NCP_PACKET_TYPE 0x06
 #define NCP_FLAGS_MASK  0xC0
@@ -25,6 +27,7 @@ static const char *TAG = "radio_bkp";
 #define NCP_RX_BUF_SIZE   2048
 #define NCP_RESP_BUF_SIZE 1200
 #define NCP_REQ_TIMEOUT_MS 5000
+#define NCP_DIAG_TIMEOUT_MS 1500
 #define NCP_MAX_ARGS       136 /* 8-byte header + 128-byte chunk */
 
 typedef struct {
@@ -642,6 +645,66 @@ esp_err_t radio_backup_restore(const uint8_t *raw, size_t len)
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
         tcp_bridge_maintenance_end();
+    }
+
+    busy_release();
+    return err;
+}
+
+esp_err_t radio_ncp_diag_poll(radio_diag_t *out)
+{
+    if (out == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+
+    /* Best-effort health probe: never take the link away from a connected
+     * host (Zigbee2MQTT). A host connecting in the tiny window between this
+     * check and maintenance_begin gets dropped and reconnects -- the poll
+     * runs every 30 s, so the disturbance is negligible. */
+    if (tcp_bridge_connected()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!busy_acquire()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t err = ctx_ensure();
+    if (err != ESP_OK) {
+        busy_release();
+        return err;
+    }
+
+    err = session_begin();
+    if (err == ESP_OK) {
+        const uint8_t *body = NULL;
+        size_t blen = 0;
+        err = ncp_request(NCP_CMD_GET_DIAGNOSTICS, NULL, 0, &body, &blen,
+                          NCP_DIAG_TIMEOUT_MS);
+        if (err == ESP_OK) {
+            /* generic_response_t (category + status) + diag_resp_t (23 B). */
+            if (blen < 2 + 23) {
+                err = ESP_ERR_INVALID_RESPONSE;
+            } else if (body[1] != 0) {
+                ESP_LOGW(TAG, "GET_DIAGNOSTICS refused (status=%u)",
+                         (unsigned)body[1]);
+                err = ESP_ERR_INVALID_RESPONSE;
+            } else {
+                const uint8_t *p = body + 2;
+                out->uptime_sec     = get_le32(p);
+                out->min_free_heap  = get_le32(p + 4);
+                out->host_rx_bytes  = get_le32(p + 8);
+                out->ncp_tx_bytes   = get_le32(p + 12);
+                out->ncp_tx_drops   = get_le32(p + 16);
+                out->reset_reason   = p[20];
+                out->safe_mode      = p[21];
+                out->boot_fail_count = p[22];
+                out->zboss_alive    = p[23];
+                out->net_state      = p[24];
+                out->valid = true;
+            }
+        }
+        session_end();
     }
 
     busy_release();

@@ -37,6 +37,13 @@ void events_log(event_kind_t kind, const char *fmt, ...)
  */
 size_t events_copy(event_record_t *dst, size_t max);
 
+/**
+ * Wall-clock offset published by the SNTP module once time is known:
+ * epoch = record.ts + base (see ntp_time_base()).
+ */
+void events_set_time_base(int64_t base);
+int64_t events_time_base(void);
+
 #ifdef __cplusplus
 }
 #endif
