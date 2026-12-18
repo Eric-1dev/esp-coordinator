@@ -41,6 +41,7 @@ const state = {
   toastTimer: null,
   apSsid: '',
   otaSlotSize: 0,
+  tz: 'MSK-3',        /* bridge timezone from /api/status */
   prevCounters: null, /* { uart_rx, tcp_rx, tcp_tx, at } for rate calc */
   chart: null,        /* last rendered history for tooltip / CSV */
   chartLog: false,
@@ -279,9 +280,10 @@ function renderStatus(st) {
     }
   }
 
-  /* Wall clock from SNTP. */
+  /* Wall clock from SNTP, shown in the bridge's configured timezone. */
+  if (st.tz) state.tz = st.tz;
   if (st.time_synced && st.epoch) {
-    setText('wall-time', new Date(st.epoch * 1000).toLocaleString());
+    setText('wall-time', formatWallTime(st.epoch, st.tz || state.tz));
     const ns = $('ntp-state');
     ns.textContent = 'синхронизировано';
     ns.className = 'state-ok';
@@ -553,7 +555,7 @@ async function loadConfig() {
 
     /* SNTP settings live next to the network ones. */
     $('ntp-server').value = cfg.ntp_server || '';
-    $('ntp-tz').value = cfg.tz || '';
+    setTimezone(cfg.tz || 'MSK-3');
 
     setMode(cfg.dhcp ? 'dhcp' : 'static');
   } catch (e) {
@@ -738,9 +740,88 @@ async function saveConfig() {
 
 /* ── Time (SNTP) ─────────────────────────────────────────── */
 
+/* Fixed GMT offsets offered in the UI (minutes east of UTC), including the
+ * common half/quarter-hour zones. No DST rules: the stored POSIX TZ string
+ * is a plain fixed offset, e.g. UTC+3 is "UTC-3" (POSIX inverts the sign). */
+const TZ_OFFSETS_MIN = [
+  -720, -660, -600, -570, -540, -480, -420, -360, -300, -240, -210, -180,
+  -120, -60, 0, 60, 120, 180, 210, 240, 270, 300, 330, 345, 360, 390, 420,
+  480, 525, 540, 570, 600, 630, 660, 720, 765, 780, 840,
+];
+
+function tzLabel(minutes) {
+  const sign = minutes < 0 ? '-' : '+';
+  const abs = Math.abs(minutes);
+  const h = Math.floor(abs / 60);
+  const m = abs % 60;
+  return `GMT${sign}${h}${m ? ':' + String(m).padStart(2, '0') : ''}`;
+}
+
+function tzToPosix(minutes) {
+  if (minutes === 0) return 'UTC0';
+  const sign = minutes > 0 ? '-' : '+';
+  const abs = Math.abs(minutes);
+  const h = Math.floor(abs / 60);
+  const m = abs % 60;
+  return `UTC${sign}${h}${m ? ':' + String(m).padStart(2, '0') : ''}`;
+}
+
+/* Recover the offset from simple fixed-offset POSIX strings like "MSK-3"
+ * or "UTC+05:30". Complex DST rules return null and stay as a custom option. */
+function posixToTzMinutes(tz) {
+  const m = String(tz || '').trim().match(/^[A-Za-z]{3,}([+-]?)(\d{1,2})(?::(\d{2}))?$/);
+  if (!m) return null;
+  const posix = (m[1] === '-' ? -1 : 1) *
+    (Number(m[2]) * 60 + Number(m[3] || 0));
+  return -posix;
+}
+
+function fillTimezones() {
+  const sel = $('ntp-tz');
+  sel.textContent = '';
+  TZ_OFFSETS_MIN.forEach((minutes) => {
+    const opt = document.createElement('option');
+    opt.value = tzToPosix(minutes);
+    opt.textContent = tzLabel(minutes);
+    sel.appendChild(opt);
+  });
+}
+
+/* Format an epoch in the bridge's configured TZ. Fixed-offset POSIX strings
+ * are converted on the client so the UI doesn't silently follow the browser
+ * timezone; complex DST rules fall back to the browser's local time. */
+function formatWallTime(epochSec, tz) {
+  const minutes = posixToTzMinutes(tz);
+  const d = new Date(epochSec * 1000);
+  if (minutes === null) return d.toLocaleString();
+  const shifted = new Date(d.getTime() + minutes * 60000);
+  return shifted.toLocaleString(undefined, { timeZone: 'UTC' });
+}
+
+function setTimezone(tz) {
+  const sel = $('ntp-tz');
+  sel.querySelectorAll('option[data-custom]').forEach((o) => o.remove());
+
+  const options = Array.from(sel.options);
+  let opt = options.find((o) => o.value === tz);
+  if (!opt) {
+    const minutes = posixToTzMinutes(tz);
+    opt = minutes === null ? null
+      : options.find((o) => o.value === tzToPosix(minutes));
+  }
+  if (!opt && tz) {
+    opt = document.createElement('option');
+    opt.value = tz;
+    opt.textContent = `Другое (${tz})`;
+    opt.dataset.custom = '1';
+    sel.appendChild(opt);
+  }
+  if (opt) sel.value = opt.value;
+}
+
 async function saveTime() {
   const server = $('ntp-server').value.trim();
-  const tz = $('ntp-tz').value.trim();
+  const tz = $('ntp-tz').value;
   if (!server) {
     toast('Укажите NTP-сервер', 'error');
     return;
@@ -1245,7 +1326,7 @@ function renderEvents(data) {
     /* With SNTP synced the backend sends the wall-clock epoch; before the
      * first sync events stay boot-relative and are shown as "ago". */
     const time = synced && e.epoch
-      ? new Date(e.epoch * 1000).toLocaleString()
+      ? formatWallTime(e.epoch, data.tz || state.tz)
       : (e.ts ? `${fmtUptime(Math.max(0, Math.floor((now / 1000) - e.ts)) || 1)} назад` : '—');
     return `<div class="event-row ${k.cls}">` +
       `<span class="ev-icon" aria-hidden="true">${k.icon}</span>` +
@@ -1297,6 +1378,8 @@ function switchTab(name) {
 }
 
 function init() {
+  fillTimezones();
+
   document.querySelectorAll('.tab').forEach((tab) => {
     tab.addEventListener('click', () => switchTab(tab.dataset.tab));
   });

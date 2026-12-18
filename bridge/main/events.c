@@ -2,6 +2,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -74,6 +75,44 @@ void events_init(void)
     events_log(EV_BOOT, "мост запущен");
 }
 
+/* vsnprintf/strlcpy cut at a byte boundary, which can split a multi-byte
+ * UTF-8 character and leave a broken byte in the JSON/UI. Drop the
+ * incomplete (or invalid) tail so stored details stay valid UTF-8. */
+static void utf8_trim_invalid(char *s)
+{
+    size_t len = strlen(s);
+    size_t i = 0;
+
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        size_t need;
+
+        if (c < 0x80) {
+            need = 1;
+        } else if ((c & 0xE0) == 0xC0) {
+            need = 2;
+        } else if ((c & 0xF0) == 0xE0) {
+            need = 3;
+        } else if ((c & 0xF8) == 0xF0) {
+            need = 4;
+        } else {
+            break; /* stray continuation byte or invalid lead */
+        }
+        if (i + need > len) {
+            break; /* sequence cut by truncation */
+        }
+        size_t k = 1;
+        while (k < need && ((unsigned char)s[i + k] & 0xC0) == 0x80) {
+            k++;
+        }
+        if (k < need) {
+            break; /* malformed continuation */
+        }
+        i += need;
+    }
+    s[i] = '\0';
+}
+
 void events_log(event_kind_t kind, const char *fmt, ...)
 {
     char detail[EVENT_DETAIL_MAX];
@@ -81,6 +120,7 @@ void events_log(event_kind_t kind, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(detail, sizeof(detail), fmt, ap);
     va_end(ap);
+    utf8_trim_invalid(detail);
 
     ESP_LOGI(TAG, "%s: %s", kind_str(kind), detail);
     events_push(kind, detail);

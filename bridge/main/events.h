@@ -16,7 +16,9 @@ typedef enum {
     EV_WARN,
 } event_kind_t;
 
-#define EVENT_DETAIL_MAX 40
+/* 72 bytes fits "Zigbee2MQTT подключился (192.168.100.42:53124)" (60 bytes)
+ * with room to spare; 32 records cost ~2.3 KB of static RAM. */
+#define EVENT_DETAIL_MAX 72
 
 typedef struct {
     uint32_t ts;                      /**< seconds since boot */
@@ -27,7 +29,8 @@ typedef struct {
 /** Start the event log and record the boot event. */
 void events_init(void);
 
-/** Append an event; detail is printf-formatted, truncated to 39 chars. */
+/** Append an event; detail is printf-formatted, truncated to 71 bytes on a
+ *  UTF-8 character boundary. */
 void events_log(event_kind_t kind, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
 

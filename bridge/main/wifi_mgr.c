@@ -399,6 +399,18 @@ void wifi_mgr_get_config(bridge_settings_t *out)
     unlock();
 }
 
+void wifi_mgr_set_time_config(const char *ntp_server, const char *tz)
+{
+    lock();
+    if (ntp_server != NULL) {
+        strlcpy(s_cfg.ntp_server, ntp_server, sizeof(s_cfg.ntp_server));
+    }
+    if (tz != NULL) {
+        strlcpy(s_cfg.tz, tz, sizeof(s_cfg.tz));
+    }
+    unlock();
+}
+
 bool wifi_mgr_connected(void)
 {
     lock();

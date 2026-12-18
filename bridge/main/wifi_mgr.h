@@ -30,6 +30,9 @@ esp_err_t wifi_mgr_start(void);
 /** Copy the configuration currently used by the station. */
 void wifi_mgr_get_config(bridge_settings_t *out);
 
+/** Update NTP server/TZ in the in-RAM config after settings_save(). */
+void wifi_mgr_set_time_config(const char *ntp_server, const char *tz);
+
 bool wifi_mgr_connected(void);
 bool wifi_mgr_ap_active(void);
 const char *wifi_mgr_ap_ssid(void);

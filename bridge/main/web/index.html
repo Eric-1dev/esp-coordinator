@@ -283,8 +283,9 @@
       <h2><span class="icon">⏱</span> Время (SNTP)</h2>
       <p class="hint">
         Сервер точного времени и часовой пояс для журнала событий. Применяется
-        сразу, без перезагрузки. Часовой пояс — POSIX-строка (для Москвы
-        <code>MSK-3</code>, POSIX отстаёт от привычного написания знаком).
+        сразу, без перезагрузки. Часовой пояс выбирается из списка сдвигов GMT
+        (фиксированный сдвиг, без перехода на летнее время) и используется для
+        времени на вкладке «Статус» и в журнале событий.
       </p>
 
       <div class="field">
@@ -294,9 +295,8 @@
       </div>
 
       <div class="field">
-        <label for="ntp-tz">Часовой пояс (POSIX TZ)</label>
-        <input id="ntp-tz" maxlength="32" autocomplete="off" spellcheck="false"
-               placeholder="MSK-3">
+        <label for="ntp-tz">Часовой пояс</label>
+        <select id="ntp-tz"></select>
       </div>
 
       <div class="actions">

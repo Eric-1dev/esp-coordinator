@@ -954,6 +954,8 @@ static size_t build_status_json(char *buf, size_t cap)
                   : (long long)0);
     jw_raw(&w, ",\"ntp_server\":");
     jw_string(&w, cfg.ntp_server);
+    jw_raw(&w, ",\"tz\":");
+    jw_string(&w, cfg.tz);
 
     char mdns_name[48];
     snprintf(mdns_name, sizeof(mdns_name), "%s.local", CONFIG_BRIDGE_HOSTNAME);
@@ -1046,17 +1048,19 @@ static esp_err_t events_get(httpd_req_t *req)
         return ESP_OK;
     }
 
-    /* Ring holds 32 records; one JSON object per event. */
+    /* Ring holds 32 records; one JSON object per event. Each event needs up
+     * to ~150 bytes with the full 71-byte detail, so budget 192 plus a fixed
+     * header that also carries the TZ string. */
     event_record_t events[32];
     size_t n = events_copy(events, sizeof(events) / sizeof(events[0]));
 
-    char *buf = malloc(128 + n * 128);
+    char *buf = malloc(192 + n * 192);
     if (buf == NULL) {
         return send_error(req, "500 Internal Server Error", "Нет памяти");
     }
 
     jw_t w;
-    jw_init(&w, buf, 128 + n * 128);
+    jw_init(&w, buf, 192 + n * 192);
 
     jw_printf(&w, "{\"ok\":true,\"count\":%u,\"events\":[", (unsigned)n);
     for (size_t i = 0; i < n; i++) {
@@ -1080,7 +1084,11 @@ static esp_err_t events_get(httpd_req_t *req)
         jw_string(&w, events[i].detail);
         jw_raw(&w, "}");
     }
-    jw_printf(&w, "],\"time_synced\":%s}", ntp_synced() ? "true" : "false");
+    bridge_settings_t cfg;
+    wifi_mgr_get_config(&cfg);
+    jw_printf(&w, "],\"time_synced\":%s,\"tz\":", ntp_synced() ? "true" : "false");
+    jw_string(&w, cfg.tz);
+    jw_raw(&w, "}");
 
     esp_err_t rc = send_json(req, "200 OK", &w);
     free(buf);
@@ -1564,6 +1572,9 @@ static esp_err_t time_post(httpd_req_t *req)
     if (settings_save(&next) != ESP_OK) {
         return send_error(req, "500 Internal Server Error", "Не удалось сохранить настройки");
     }
+    /* Keep the in-RAM copy in sync: /api/config, /api/time and the next
+     * /api/config save all read it, so a stale copy would revert the change. */
+    wifi_mgr_set_time_config(next.ntp_server, next.tz);
 
     ntp_apply(next.ntp_server, next.tz);
     ESP_LOGI(TAG, "time settings applied: server=\"%s\" tz=\"%s\"",
